@@ -107,22 +107,17 @@ def verify_stage_output(
 
     if stage == "report":
         report_text = output.get("report_text")
-        if not isinstance(report_text, str) or len(report_text.strip()) < 20:
-            return False, "Report text is missing or too short."
-
-        expected_total = expected_analysis["total_spend"]
-        found_amounts = _extract_amounts(report_text)
-        if not any(abs(val - expected_total) <= 0.01 for val in found_amounts):
+        expected_report = workers.build_verified_report(expected_analysis, expected_clean["summary"])
+        if not isinstance(report_text, str) or report_text != expected_report:
             return (
                 False,
-                f"Report text does not include the verified total spend (${expected_total:.2f}).",
+                "Report text does not exactly match the verified template rebuilt from the original CSV.",
             )
 
-        top_cat_name = expected_analysis["top_category"]["name"].lower()
-        if top_cat_name not in report_text.lower():
+        if output.get("commentary") is not None and output.get("commentary_status") != "unverified":
             return (
                 False,
-                f"Report text does not mention the verified top category '{top_cat_name}'.",
+                "AI-written commentary must be labeled commentary_status='unverified'.",
             )
 
         if "analysis" in output and isinstance(output["analysis"], dict):
@@ -130,6 +125,6 @@ def verify_stage_output(
             if not sub_ok:
                 return False, f"Report attached invalid analysis: {sub_reason}"
 
-        return True, "Independently verified report facts against original CSV."
+        return True, "Independently verified exact fixed-template report against original CSV."
 
     return False, f"Unsupported stage for verification: {stage}"

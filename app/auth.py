@@ -130,7 +130,9 @@ async def verify_agent_request(request: Request) -> dict:
         )
 
     body = await request.body()
-    message = build_signing_message(request.method, request.url.path, body, timestamp_raw, nonce)
+    message = build_signing_message(
+        request.method, request.url.path, body, timestamp_raw, nonce, agent_id=str(agent_id)
+    )
 
     if not verify_signature(claimed["public_key"], message, signature_raw):
         # Check if another registered agent actually signed this request (impersonation!).

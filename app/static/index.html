@@ -349,6 +349,12 @@
           rep.style.marginTop = "4px";
           noteTd.appendChild(rep);
         }
+        if (t.output_data && t.output_data.commentary) {
+          const comm = el("div", "small", `AI Commentary (unverified): ${t.output_data.commentary}`);
+          comm.style.marginTop = "4px";
+          comm.style.color = "#fcd34d";
+          noteTd.appendChild(comm);
+        }
         tr.appendChild(noteTd);
         body.appendChild(tr);
       }

@@ -170,8 +170,8 @@ def analyze_expenses(cleaned_rows: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
-def _fallback_report(analysis: dict[str, Any], cleaning_summary: dict[str, Any] | None) -> str:
-    """Deterministic plain-English report when no LLM key is set or the API fails."""
+def build_verified_report(analysis: dict[str, Any], cleaning_summary: dict[str, Any] | None) -> str:
+    """Fixed deterministic template built strictly from verified analysis."""
     categories = ", ".join(
         f"{name} (${total:.2f})" for name, total in analysis["spend_by_category"].items()
     )
@@ -194,11 +194,11 @@ def _fallback_report(analysis: dict[str, Any], cleaning_summary: dict[str, Any] 
 
 
 def _call_gemini(api_key: str, analysis: dict[str, Any], cleaning_summary: dict[str, Any] | None) -> str:
-    """Call Gemini to phrase the report text using only the precomputed numbers."""
+    """Call Gemini to phrase optional unverified commentary from precomputed numbers."""
     model = os.environ.get("AGENTNET_LLM_MODEL", "gemini-2.0-flash")
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
     prompt = (
-        "Write a concise 3-5 sentence plain-English expense report using ONLY the numbers below. "
+        "Write a concise 3-5 sentence plain-English expense commentary using ONLY the numbers below. "
         "Do not invent any figures or recommendations outside these facts.\n\n"
         f"Cleaning summary: {json.dumps(cleaning_summary)}\n"
         f"Analysis: {json.dumps(analysis)}"
@@ -222,28 +222,35 @@ def generate_report(
     analysis: dict[str, Any],
     cleaning_summary: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Write a short report using GEMINI_API_KEY if set, otherwise a deterministic fallback."""
+    """Always deliver the exact fixed-template report; keep AI commentary separate and unverified."""
+    verified_report = build_verified_report(analysis, cleaning_summary)
     api_key = os.environ.get("GEMINI_API_KEY", "").strip()
     if not api_key:
         return {
-            "report_text": _fallback_report(analysis, cleaning_summary),
-            "generator": "fallback",
+            "report_text": verified_report,
+            "commentary": None,
+            "commentary_status": "none",
+            "generator": "template",
             "fallback_reason": "GEMINI_API_KEY not set",
             "analysis": analysis,
         }
 
     try:
-        text = _call_gemini(api_key, analysis, cleaning_summary)
+        ai_text = _call_gemini(api_key, analysis, cleaning_summary)
         return {
-            "report_text": text,
-            "generator": "llm",
+            "report_text": verified_report,
+            "commentary": ai_text,
+            "commentary_status": "unverified",
+            "generator": "template+llm_commentary",
             "fallback_reason": None,
             "analysis": analysis,
         }
     except (urllib.error.URLError, KeyError, IndexError, ValueError, TimeoutError) as exc:
         return {
-            "report_text": _fallback_report(analysis, cleaning_summary),
-            "generator": "fallback",
+            "report_text": verified_report,
+            "commentary": None,
+            "commentary_status": "none",
+            "generator": "template",
             "fallback_reason": f"LLM call failed: {type(exc).__name__}",
             "analysis": analysis,
         }

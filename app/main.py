@@ -43,7 +43,7 @@ def _compute_gain(actor: dict[str, Any], target: dict[str, Any], base_gain: int 
     - Requester must already be trusted (reputation >= TRUSTED_THRESHOLD).
     - Repeated gains from the same actor -> target shrink: base // (2 ** prior_gains).
     """
-    if actor["owner"] == target["owner"]:
+    if actor["owner"].strip().lower() == target["owner"].strip().lower():
         return 0, f"Same-owner gain ignored ({actor['owner']} -> {target['owner']})."
     if actor["reputation"] < db.TRUSTED_THRESHOLD:
         return (
@@ -508,9 +508,15 @@ def submit_review(
 
     ignored = False
     score_delta = 0
-    if reviewer["owner"] == target["owner"]:
+    if reviewer["owner"].strip().lower() == target["owner"].strip().lower():
         ignored = True
         reason = f"Same-owner review ignored ({reviewer['owner']} == {target['owner']})."
+    elif reviewer["reputation"] < db.TRUSTED_THRESHOLD:
+        reason = (
+            f"Reviewer {reviewer['name']} is not yet trusted "
+            f"(reputation {reviewer['reputation']} < {db.TRUSTED_THRESHOLD}); "
+            "review recorded with no score change."
+        )
     elif payload.rating >= 4:
         score_delta, gain_reason = _compute_gain(reviewer, target, base_gain=db.PASS_GAIN)
         reason = f"Positive review ({payload.rating}/5) for verified task {task['id']}. {gain_reason}"

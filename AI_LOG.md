@@ -128,3 +128,20 @@ Truthful log of how AI was used during AgentNet, including mistakes and changes.
   - Critical finding still open: `X-Agent-Id` is not inside the signed message (`build_signing_message`), so intercepting honest agent `C`'s valid request and changing `X-Agent-Id` to `A` can still falsely penalize `C` by `-20`.
   - High findings still open: case-sensitive `owner` comparison (`"team-data"` vs `"Team-Data"`), untrusted negative review griefing (`fake_reviews.py`), whitewashing/self-reported `owner`/no proof-of-key-possession at signup, heuristic report checker (`bad_work.py`), and trivial CSV farming across colluding trusted accounts.
   - Also still open: no external anchor for `head_hash`, no rate limit on admin token guessing, query strings not signed, `used_nonces` not pruned, and timeline sort mixes `audit_log.id` and `reputation_events.id` on same-second timestamps.
+
+## Step 9 — Round 2: 4 Final Hardening Fixes (2026-12-28)
+- **What AI was used for:** Applying only the 4 requested fixes, each with a failing test first in `tests/test_fixes.py`:
+  1. `app/crypto.py` + `app/auth.py`: included `X-Agent-Id` in `build_signing_message` / `sign_request` / `make_auth_headers` so swapping `X-Agent-Id` on a captured valid request returns `401` and never frames innocent agents. Confirmed duplicate public key registration already returns `409 Conflict` (`UNIQUE` + canonical base64 validation).
+  2. `app/db.py` + `app/main.py`: normalized owner comparisons with `.strip().lower()` across `_compute_gain`, `submit_review`, and `complete_task_if_active`.
+  3. `app/main.py`: untrusted reviewers (`reputation < TRUSTED_THRESHOLD`) cannot move scores up or down (`score_delta = 0` for both positive and negative reviews).
+  4. `app/workers.py` + `app/checker.py` + `app/static/index.html`: `report_text` is always built from verified analysis using the deterministic fixed template (`build_verified_report`); checker rebuilds it from the original CSV and requires an exact string match; optional AI prose is returned separately as `commentary` with `commentary_status="unverified"` and earns nothing.
+  - Updated `tests/test_pipeline.py`, `tests/test_attacks.py`, `attacks/fake_reviews.py`, and `attacks/bad_work.py` to reflect the new honest outcomes (`BLOCKED` on all 3 attacks; `55 passed`).
+- **What AI got wrong:** Nothing broke during this step; all 4 failing tests failed for the exact expected reasons before patching and passed immediately after.
+- **What was changed or rejected:**
+  - Did **not** refactor unrelated code and left all other audit items untouched.
+- **Weaknesses / still honestly open:**
+  - No proof-of-key-possession signature required at `POST /agents` signup (someone could register another team's unused public key under a fake name first, though they cannot sign with it).
+  - Self-reported `owner` strings still cannot stop one person from creating many unrelated fake owner names (mitigated by starting new agents at `20 < 40`).
+  - Whitewashing (registering a fresh name/keypair resets score to `20`).
+  - Rotating colluding trusted pairs could still farm trivial 1-row CSVs.
+  - `head_hash` of `audit_log` is not anchored outside SQLite; no rate limit on admin token guessing or failed auth requests; query strings are not signed; `used_nonces` rows are never pruned; `build_timeline` mixes `audit_log.id` and `reputation_events.id` on same-second timestamps; `app/checker.py` leaves an unused `_extract_amounts` helper behind (left alone to avoid unrelated edits).

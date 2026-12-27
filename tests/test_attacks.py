@@ -21,9 +21,9 @@ def test_attack_fake_reviews_script():
     assert res["sybil_deltas"] == [0, 0, 0]
     assert res["dup_status"] == 409
     assert res["attacker_before"] == 20 and res["attacker_after"] == 20
-    # Honest report: negative griefing by untrusted requester currently gets through.
-    assert res["honest_before"] == 50 and res["honest_after"] == 35
-    assert res["verdict"] == "PARTIALLY SUCCEEDED"
+    # Untrusted negative review no longer changes honest Analyst's score.
+    assert res["honest_before"] == 50 and res["honest_after"] == 50
+    assert res["verdict"] == "BLOCKED"
 
 
 def test_attack_bad_work_script():
@@ -31,6 +31,6 @@ def test_attack_bad_work_script():
     assert res["bad_cleaner"]["verified"] is False and res["bad_cleaner"]["after"] == 5
     assert res["bad_analyst"]["verified"] is False and res["bad_analyst"]["after"] == 5
     assert res["bad_reporter"]["verified"] is False and res["bad_reporter"]["after"] == 5
-    # Honest report: sneaky report with right total + extra lie slips past heuristic checker.
-    assert res["sneaky_reporter"]["verified"] is True
-    assert res["verdict"] == "PARTIALLY BLOCKED"
+    # Exact fixed-template match now catches SneakyReporter too.
+    assert res["sneaky_reporter"]["verified"] is False and res["sneaky_reporter"]["after"] == 5
+    assert res["verdict"] == "BLOCKED"

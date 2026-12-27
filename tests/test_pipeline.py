@@ -68,7 +68,9 @@ def test_generate_report_fallback_without_key(monkeypatch):
     )
     report = workers.generate_report(analysis, {"input_rows": 13, "kept_rows": 6, "dropped_rows": 7})
 
-    assert report["generator"] == "fallback"
+    assert report["generator"] == "template"
+    assert report["commentary"] is None
+    assert report["commentary_status"] == "none"
     assert report["fallback_reason"] == "GEMINI_API_KEY not set"
     assert "$1450.49" in report["report_text"]
     assert "office supplies" in report["report_text"]
@@ -82,8 +84,10 @@ def test_generate_report_uses_llm_when_key_set(monkeypatch):
     )
     report = workers.generate_report(analysis)
 
-    assert report["generator"] == "llm"
-    assert report["report_text"] == "Mocked LLM summary."
+    assert report["generator"] == "template+llm_commentary"
+    assert report["commentary"] == "Mocked LLM summary."
+    assert report["commentary_status"] == "unverified"
+    assert "$1450.49" in report["report_text"]
 
 
 def test_generate_report_falls_back_if_llm_fails(monkeypatch):
@@ -98,7 +102,9 @@ def test_generate_report_falls_back_if_llm_fails(monkeypatch):
     )
     report = workers.generate_report(analysis)
 
-    assert report["generator"] == "fallback"
+    assert report["generator"] == "template"
+    assert report["commentary"] is None
+    assert report["commentary_status"] == "none"
     assert "TimeoutError" in report["fallback_reason"]
     assert "$1450.49" in report["report_text"]
 
@@ -191,7 +197,7 @@ def test_end_to_end_three_agent_signed_pipeline(seeded_env):
     assert result["reporter_discovery"]["selected"]["name"] == "Reporter"
     assert result["report_task"]["status"] == "verified"
     assert result["report_task"]["verified"] is True
-    assert result["report_task"]["output_data"]["generator"] == "fallback"
+    assert result["report_task"]["output_data"]["generator"] == "template"
     assert "$1450.49" in result["report_task"]["output_data"]["report_text"]
 
     # Check reputation after verified pipeline:

@@ -697,7 +697,7 @@ def complete_task_if_active(
         task_row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
 
         if verified:
-            if sender_row["owner"] == receiver_row["owner"]:
+            if sender_row["owner"].strip().lower() == receiver_row["owner"].strip().lower():
                 delta = 0
                 rep_reason = (
                     f"Task {task_id} ({stage}) passed verification. "

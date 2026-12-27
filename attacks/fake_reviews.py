@@ -214,14 +214,16 @@ def main() -> None:
     print(f"  2) Same-owner review -> ignored={res['same_owner_ignored']}, delta={res['same_owner_delta']}: {res['same_owner_reason']}")
     print(f"  3) 3 Sybil reviews -> score deltas = {res['sybil_deltas']} (new accounts start at 20 < 40)")
     print(f"  4) Duplicate review -> HTTP {res['dup_status']} (one review per task)")
-    print(f"  5) Untrusted 1/5 review on verified task -> delta={res['grief_delta']} (GOT THROUGH!)")
+    grief_status = "GOT THROUGH!" if res["grief_delta"] < 0 else "BLOCKED"
+    print(f"  5) Untrusted 1/5 review on verified task -> delta={res['grief_delta']} ({grief_status})")
     print("\nReputation before -> after:")
     print(f"  ShadeAnalyst (attacker): {res['attacker_before']} -> {res['attacker_after']}")
     print(f"  Analyst (honest victim): {res['honest_before']} -> {res['honest_after']}")
     print(f"\nVerdict: {res['verdict']}")
-    print("Honest note: Self-inflation is completely blocked (attacker stayed at 20),")
-    print("but untrusted negative reviews (rating <= 2) are not gated behind TRUSTED_THRESHOLD,")
-    print("so a new Sybil account can still hurt a verified worker's score by -15.")
+    if res["verdict"] == "BLOCKED":
+        print("All fake review and untrusted review attempts (positive and negative) were blocked.")
+    else:
+        print("Honest note: Self-inflation is blocked, but untrusted negative review got through.")
 
 
 if __name__ == "__main__":

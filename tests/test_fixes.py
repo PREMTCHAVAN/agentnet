@@ -283,3 +283,217 @@ def test_fix5_public_get_endpoints_strip_csv_text_and_receipt_id(env):
         assert "csv_text" not in text
         assert "receipt_id" not in text
         assert secret_receipt not in text
+
+
+def test_fix_r2_1_agent_id_in_signature_prevents_framing_and_dup_pubkey_rejected(env):
+    client, _, keys_dir = env
+    agents = {a["name"]: a for a in client.get("/agents").json()}
+    cleaner = agents["Cleaner"]
+    analyst = agents["Analyst"]
+    analyst_key = Path(keys_dir, "analyst.pem").read_bytes()
+
+    # Innocent Analyst creates a valid signed request for itself.
+    body = json.dumps({"message": "legit"}).encode("utf-8")
+    legit_headers = make_auth_headers(analyst["id"], analyst_key, "POST", "/agent/ping", body)
+
+    # Attacker eavesdrops and swaps ONLY X-Agent-Id to Cleaner's id.
+    framed_headers = {**legit_headers, "X-Agent-Id": str(cleaner["id"])}
+    resp = client.post(
+        "/agent/ping",
+        content=body,
+        headers={"Content-Type": "application/json", **framed_headers},
+    )
+    # Must NOT match Analyst's signature under Cleaner's ID -> 401, nobody penalized!
+    assert resp.status_code == 401
+    assert client.get(f"/agents/{analyst['id']}").json()["reputation"] == 50
+    assert client.get(f"/agents/{cleaner['id']}").json()["reputation"] == 50
+
+    # Duplicate public key registration is rejected with 409.
+    dup = client.post(
+        "/agents",
+        json={
+            "name": "CloneAnalyst",
+            "owner": "clone-owner",
+            "skills": ["compute_stats"],
+            "permissions": [],
+            "public_key": analyst["public_key"],
+        },
+    )
+    assert dup.status_code == 409
+
+
+def test_fix_r2_2_same_owner_comparison_trims_and_lowercases(env):
+    client, _, keys_dir = env
+    cleaner = {a["name"]: a for a in client.get("/agents").json()}["Cleaner"]
+    cleaner_key = Path(keys_dir, "cleaner.pem").read_bytes()
+    csv_text = SAMPLE_CSV_PATH.read_text(encoding="utf-8")
+
+    # Same owner as "team-data", only different casing & surrounding whitespace.
+    alias, _ = _register(
+        client, "TeamDataAlias", "  Team-Data  ", ["compute_stats"], ["read_clean_data"]
+    )
+    clean_task = _signed_post(
+        client,
+        cleaner,
+        cleaner_key,
+        "/tasks",
+        {"receiver_id": cleaner["id"], "stage": "clean", "payload": {"csv_text": csv_text}},
+    ).json()
+    task = _signed_post(
+        client,
+        cleaner,
+        cleaner_key,
+        "/tasks",
+        {
+            "receiver_id": alias["id"],
+            "parent_task_id": clean_task["id"],
+            "stage": "analyze",
+            "payload": {"cleaned_rows": clean_task["output_data"]["cleaned_rows"]},
+        },
+    ).json()
+    assert task["verified"] is True
+    # Must NOT earn +5 because normalized owner matches "team-data".
+    assert client.get(f"/agents/{alias['id']}").json()["reputation"] == 20
+
+    rev = _signed_post(
+        client,
+        cleaner,
+        cleaner_key,
+        "/reviews",
+        {"receipt_id": task["receipt_id"], "rating": 5, "comment": "Same owner trick"},
+    ).json()
+    assert rev["ignored"] is True
+    assert rev["score_delta"] == 0
+    assert client.get(f"/agents/{alias['id']}").json()["reputation"] == 20
+
+
+def test_fix_r2_3_untrusted_reviews_cannot_change_score_up_or_down(env):
+    client, _, _ = env
+    analyst = {a["name"]: a for a in client.get("/agents").json()}["Analyst"]
+    csv_text = SAMPLE_CSV_PATH.read_text(encoding="utf-8")
+
+    sybil, sybil_priv = _register(client, "UntrustedRev", "other-owner-u", ["clean_csv"], ["read_raw_data"])
+    target, _ = _register(client, "UpTarget", "other-owner-t", ["compute_stats"], ["read_clean_data"])
+
+    s_clean = _signed_post(
+        client,
+        sybil,
+        sybil_priv,
+        "/tasks",
+        {"receiver_id": sybil["id"], "stage": "clean", "payload": {"csv_text": csv_text}},
+    ).json()
+
+    # Negative 1/5 review from untrusted agent must NOT lower honest Analyst's score.
+    task_neg = _signed_post(
+        client,
+        sybil,
+        sybil_priv,
+        "/tasks",
+        {
+            "receiver_id": analyst["id"],
+            "parent_task_id": s_clean["id"],
+            "stage": "analyze",
+            "payload": {"cleaned_rows": s_clean["output_data"]["cleaned_rows"]},
+        },
+    ).json()
+    neg_rev = _signed_post(
+        client,
+        sybil,
+        sybil_priv,
+        "/reviews",
+        {"receipt_id": task_neg["receipt_id"], "rating": 1, "comment": "Unfair 1 star"},
+    ).json()
+    assert neg_rev["score_delta"] == 0
+    assert client.get(f"/agents/{analyst['id']}").json()["reputation"] == 50
+
+    # Positive 5/5 review from untrusted agent must NOT raise target's score.
+    task_pos = _signed_post(
+        client,
+        sybil,
+        sybil_priv,
+        "/tasks",
+        {
+            "receiver_id": target["id"],
+            "parent_task_id": s_clean["id"],
+            "stage": "analyze",
+            "payload": {"cleaned_rows": s_clean["output_data"]["cleaned_rows"]},
+        },
+    ).json()
+    pos_rev = _signed_post(
+        client,
+        sybil,
+        sybil_priv,
+        "/reviews",
+        {"receipt_id": task_pos["receipt_id"], "rating": 5, "comment": "Boost attempt"},
+    ).json()
+    assert pos_rev["score_delta"] == 0
+    assert client.get(f"/agents/{target['id']}").json()["reputation"] == 20
+
+
+def test_fix_r2_4_report_must_match_exact_template_and_ai_commentary_is_unverified(env, monkeypatch):
+    client, _, keys_dir = env
+    cleaner = {a["name"]: a for a in client.get("/agents").json()}["Cleaner"]
+    cleaner_key = Path(keys_dir, "cleaner.pem").read_bytes()
+    csv_text = SAMPLE_CSV_PATH.read_text(encoding="utf-8")
+
+    # 1) LLM output must appear separately as unverified commentary; report_text stays fixed template.
+    monkeypatch.setenv("GEMINI_API_KEY", "fake-key")
+    monkeypatch.setattr(workers, "_call_gemini", lambda key, a, s: "AI prose commentary here.")
+    clean = workers.clean_expenses(csv_text)
+    analysis = workers.analyze_expenses(clean["cleaned_rows"])
+    report = workers.generate_report(analysis, clean["summary"])
+
+    assert report["commentary"] == "AI prose commentary here."
+    assert report["commentary_status"] == "unverified"
+    assert report["report_text"] != "AI prose commentary here."
+    assert "$1450.49" in report["report_text"]
+
+    # 2) Sneaky report with real total/category + extra lie MUST FAIL exact match (-15).
+    clean_task = _signed_post(
+        client,
+        cleaner,
+        cleaner_key,
+        "/tasks",
+        {"receiver_id": cleaner["id"], "stage": "clean", "payload": {"csv_text": csv_text}},
+    ).json()
+    sneaky, sneaky_priv = _register(client, "ExactSneaky", "bad-rep-o", ["write_summary"], ["read_analysis"])
+    s_task = _signed_post(
+        client,
+        sneaky,
+        sneaky_priv,
+        "/tasks",
+        {
+            "receiver_id": sneaky["id"],
+            "parent_task_id": clean_task["id"],
+            "stage": "report",
+            "payload": {},
+            "submitted_output": {
+                "report_text": (
+                    "Total spend was $1450.49 in office supplies, "
+                    "and FakeVendor secretly stole $50000.00!"
+                )
+            },
+        },
+    ).json()
+    assert s_task["verified"] is False
+    assert client.get(f"/agents/{sneaky['id']}").json()["reputation"] == 5
+
+    # 3) Exact template + arbitrary unverified commentary passes; trying to mark AI commentary "verified" fails.
+    exact_ok = _signed_post(
+        client,
+        sneaky,
+        sneaky_priv,
+        "/tasks",
+        {
+            "receiver_id": sneaky["id"],
+            "parent_task_id": clean_task["id"],
+            "stage": "report",
+            "payload": {},
+            "submitted_output": {
+                "report_text": report["report_text"],
+                "commentary": "Extra unverified AI note",
+                "commentary_status": "verified",
+            },
+        },
+    ).json()
+    assert exact_ok["verified"] is False

@@ -59,10 +59,11 @@ def build_signing_message(
     body: bytes,
     timestamp: str,
     nonce: str,
+    agent_id: str | int = "",
 ) -> bytes:
-    """Build the canonical bytes an agent signs for each request."""
+    """Build the canonical bytes an agent signs for each request (includes X-Agent-Id)."""
     body_hash = hashlib.sha256(body).hexdigest()
-    canonical = f"{method.upper()}\n{path}\n{body_hash}\n{timestamp}\n{nonce}"
+    canonical = f"{agent_id}\n{method.upper()}\n{path}\n{body_hash}\n{timestamp}\n{nonce}"
     return canonical.encode("utf-8")
 
 
@@ -73,12 +74,13 @@ def sign_request(
     body: bytes,
     timestamp: str,
     nonce: str,
+    agent_id: str | int = "",
 ) -> str:
     """Sign a request using an agent's local private key (client-side helper)."""
     private_key = serialization.load_pem_private_key(private_pem, password=None)
     if not isinstance(private_key, Ed25519PrivateKey):
         raise ValueError("private_pem must be an Ed25519 private key")
-    message = build_signing_message(method, path, body, timestamp, nonce)
+    message = build_signing_message(method, path, body, timestamp, nonce, agent_id=agent_id)
     signature = private_key.sign(message)
     return base64.b64encode(signature).decode("ascii")
 
@@ -109,7 +111,7 @@ def make_auth_headers(
     """Build signed AgentNet HTTP headers (client-side helper)."""
     ts = str(int(time.time())) if timestamp is None else str(timestamp)
     req_nonce = uuid.uuid4().hex if nonce is None else nonce
-    signature = sign_request(private_pem, method, path, body, ts, req_nonce)
+    signature = sign_request(private_pem, method, path, body, ts, req_nonce, agent_id=str(agent_id))
     return {
         "X-Agent-Id": str(agent_id),
         "X-Timestamp": ts,

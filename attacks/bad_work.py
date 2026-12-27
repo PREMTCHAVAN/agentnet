@@ -204,9 +204,10 @@ def main() -> None:
         item = res[key]
         print(f"  {label:15s}: {item['before']} -> {item['after']}")
     print(f"\nVerdict: {res['verdict']}")
-    print("Honest note: All bogus CSV/stats/totals are caught and penalized -15.")
-    print("However, the report checker only looks for the verified total and top category name,")
-    print("so SneakyReporter's extra fabricated sentence passed verification.")
+    if res["verdict"] == "BLOCKED":
+        print("All bogus CSV/stats/reports — including SneakyReporter — failed exact verification and lost -15.")
+    else:
+        print("Honest note: SneakyReporter slipped past the report checker.")
 
 
 if __name__ == "__main__":
