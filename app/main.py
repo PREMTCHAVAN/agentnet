@@ -152,6 +152,16 @@ class AuditLogOut(BaseModel):
     outcome: str
     reason: str
     created_at: str
+    prev_hash: str
+    entry_hash: str
+
+
+class AuditVerifyOut(BaseModel):
+    valid: bool
+    checked_entries: int
+    head_hash: str
+    broken_at_id: int | None
+    reason: str
 
 
 class ReputationEventOut(BaseModel):
@@ -657,6 +667,12 @@ def list_reputation_events() -> list[dict]:
 @app.get("/audit", response_model=list[AuditLogOut])
 def get_audit_log() -> list[dict]:
     return db.list_audit_logs()
+
+
+@app.get("/audit/verify", response_model=AuditVerifyOut)
+def verify_audit() -> dict:
+    """Verify the SHA-256 hash chain across all audit_log entries."""
+    return db.verify_audit_log()
 
 
 @app.get("/timeline")

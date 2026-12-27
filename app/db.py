@@ -4,11 +4,13 @@ The server stores only public agent profiles and Ed25519 public keys.
 Private keys are never stored in this database.
 """
 
+import hashlib
 import json
 import os
 import sqlite3
 from collections.abc import Iterator
 from contextlib import contextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -20,6 +22,7 @@ MIN_REPUTATION = 0
 MAX_REPUTATION = 100
 PASS_GAIN = 5
 FAIL_PENALTY = 15
+GENESIS_HASH = "0" * 64
 
 
 def get_db_path(db_path: str | Path | None = None) -> Path:
@@ -104,10 +107,35 @@ def init_db(db_path: str | Path | None = None) -> None:
                 action TEXT NOT NULL,
                 outcome TEXT NOT NULL,
                 reason TEXT NOT NULL,
-                created_at TEXT NOT NULL DEFAULT (datetime('now'))
+                created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                prev_hash TEXT NOT NULL DEFAULT '',
+                entry_hash TEXT NOT NULL DEFAULT ''
             )
             """
         )
+
+        audit_cols = {row["name"] for row in conn.execute("PRAGMA table_info(audit_log)").fetchall()}
+        if "prev_hash" not in audit_cols:
+            conn.execute("ALTER TABLE audit_log ADD COLUMN prev_hash TEXT NOT NULL DEFAULT ''")
+        if "entry_hash" not in audit_cols:
+            conn.execute("ALTER TABLE audit_log ADD COLUMN entry_hash TEXT NOT NULL DEFAULT ''")
+
+        # Backfill hash chain for any older pre-Step-7 rows missing hashes.
+        missing_hashes = conn.execute(
+            "SELECT COUNT(*) AS cnt FROM audit_log WHERE entry_hash = ''"
+        ).fetchone()["cnt"]
+        if missing_hashes:
+            rows = conn.execute("SELECT * FROM audit_log ORDER BY id ASC").fetchall()
+            prev = GENESIS_HASH
+            for r in rows:
+                h = _compute_audit_hash(
+                    prev, r["actor"], r["actual_signer"], r["action"], r["outcome"], r["reason"], r["created_at"]
+                )
+                conn.execute(
+                    "UPDATE audit_log SET prev_hash = ?, entry_hash = ? WHERE id = ?",
+                    (prev, h, r["id"]),
+                )
+                prev = h
 
         conn.execute(
             """
@@ -362,6 +390,28 @@ def check_and_store_nonce(
         return False
 
 
+def _compute_audit_hash(
+    prev_hash: str,
+    actor: str | None,
+    actual_signer: str | None,
+    action: str,
+    outcome: str,
+    reason: str,
+    created_at: str,
+) -> str:
+    payload = {
+        "prev_hash": prev_hash,
+        "actor": actor,
+        "actual_signer": actual_signer,
+        "action": action,
+        "outcome": outcome,
+        "reason": reason,
+        "created_at": created_at,
+    }
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(canonical).hexdigest()
+
+
 def record_audit(
     action: str,
     outcome: str,
@@ -370,17 +420,75 @@ def record_audit(
     actual_signer: str | None = None,
     db_path: str | Path | None = None,
 ) -> dict[str, Any]:
-    """Append an event to audit_log so humans can inspect what happened and why."""
+    """Append a hash-chained event to audit_log so tampering is detectable."""
+    created_at = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
     with get_connection(db_path) as conn:
+        last = conn.execute(
+            "SELECT entry_hash FROM audit_log ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+        prev_hash = last["entry_hash"] if last and last["entry_hash"] else GENESIS_HASH
+        entry_hash = _compute_audit_hash(
+            prev_hash, actor, actual_signer, action, outcome, reason, created_at
+        )
         cursor = conn.execute(
             """
-            INSERT INTO audit_log (actor, actual_signer, action, outcome, reason)
-            VALUES (?, ?, ?, ?, ?)
+            INSERT INTO audit_log (
+                actor, actual_signer, action, outcome, reason, created_at, prev_hash, entry_hash
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             """,
-            (actor, actual_signer, action, outcome, reason),
+            (actor, actual_signer, action, outcome, reason, created_at, prev_hash, entry_hash),
         )
         row = conn.execute("SELECT * FROM audit_log WHERE id = ?", (cursor.lastrowid,)).fetchone()
     return dict(row)
+
+
+def verify_audit_log(db_path: str | Path | None = None) -> dict[str, Any]:
+    """Verify every audit_log row's SHA-256 hash and link to the previous row."""
+    with get_connection(db_path) as conn:
+        rows = conn.execute("SELECT * FROM audit_log ORDER BY id ASC").fetchall()
+
+    expected_prev = GENESIS_HASH
+    checked = 0
+    for row in rows:
+        checked += 1
+        if row["prev_hash"] != expected_prev:
+            return {
+                "valid": False,
+                "checked_entries": checked,
+                "head_hash": expected_prev,
+                "broken_at_id": row["id"],
+                "reason": (
+                    f"Entry #{row['id']} prev_hash mismatch "
+                    "(previous entry was modified, deleted, or reordered)."
+                ),
+            }
+        expected_hash = _compute_audit_hash(
+            row["prev_hash"],
+            row["actor"],
+            row["actual_signer"],
+            row["action"],
+            row["outcome"],
+            row["reason"],
+            row["created_at"],
+        )
+        if row["entry_hash"] != expected_hash:
+            return {
+                "valid": False,
+                "checked_entries": checked,
+                "head_hash": expected_prev,
+                "broken_at_id": row["id"],
+                "reason": f"Entry #{row['id']} hash mismatch (entry data was modified).",
+            }
+        expected_prev = row["entry_hash"]
+
+    return {
+        "valid": True,
+        "checked_entries": checked,
+        "head_hash": expected_prev,
+        "broken_at_id": None,
+        "reason": f"All {checked} audit log entries verified intact.",
+    }
 
 
 def list_audit_logs(db_path: str | Path | None = None) -> list[dict[str, Any]]:

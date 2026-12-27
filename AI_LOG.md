@@ -97,3 +97,16 @@ Truthful log of how AI was used during AgentNet, including mistakes and changes.
   - Stopping an agent mid-task cannot kill an already-running external network call (like an in-flight Gemini request) until it returns — it stops the task from being saved/verified/rewarded immediately afterward.
   - Still open from Step 5 (documented openly): untrusted negative review griefing in `attacks/fake_reviews.py` and heuristic report check in `attacks/bad_work.py`.
   - Still pending: final one-page writeup/submission polish (and optional bonus feature if wanted).
+
+## Step 7 — Tamper-Evident Hash-Chained Activity Log (2026-12-27)
+- **What AI was used for:** Adding `prev_hash` and `entry_hash` SHA-256 columns (with safe `ALTER TABLE` + backfill migration for older DBs), `_compute_audit_hash()`, and `verify_audit_log()` in `app/db.py`; adding `GET /audit/verify` and hash fields on `AuditLogOut` in `app/main.py`; adding the **Verify Log** button and status badge in `app/static/index.html`; and writing 5 tests in `tests/test_audit_chain.py` (46 total passing).
+- **What AI got wrong:** Nothing broke on the first run for this step.
+- **What was changed or rejected:**
+  - Generated `created_at` in Python UTC (`datetime.now(timezone.utc)`) instead of relying on SQLite's `datetime('now')` default so the hashed string matches the exact stored string.
+  - Backfilled existing pre-Step-7 `audit_log` rows automatically during `init_db()` so upgraded databases pass verification immediately.
+  - Chose a clean SHA-256 hash chain (inspired by Git commit chains / append-only audit logs) instead of introducing a heavy blockchain or external ledger.
+- **Weaknesses / unfinished:**
+  - An attacker with full write access to SQLite who also knows the hash function could rewrite an old row *and recompute every hash after it* — preventing that requires anchoring `head_hash` outside SQLite (e.g., periodically exporting or signing it elsewhere).
+  - Concurrent writers could race when reading the latest `entry_hash` without `BEGIN IMMEDIATE` (fine for single-process hackathon demo, noted honestly).
+  - `reputation_events` is not hash-chained yet (only `audit_log` is).
+  - Still open from Step 5 (documented honestly): untrusted negative review griefing and heuristic report check. Still pending: final one-page writeup for submission.

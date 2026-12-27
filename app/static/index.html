@@ -178,7 +178,14 @@
     </section>
 
     <section>
-      <h2>Timeline (What Each Agent Did &amp; Why)</h2>
+      <div class="agent-head" style="margin-bottom: 10px;">
+        <h2 style="margin: 0;">Timeline (What Each Agent Did &amp; Why)</h2>
+        <div class="controls">
+          <span id="verifyBadge" class="badge badge-warn">Log not verified</span>
+          <button id="verifyLogBtn" class="btn-neutral" type="button">Verify Log</button>
+        </div>
+      </div>
+      <div id="verifyDetail" class="small" style="margin-bottom: 8px;"></div>
       <div class="table-wrap">
         <table>
           <thead>
@@ -411,9 +418,32 @@
       }
     }
 
+    async function verifyAuditLog() {
+      const badge = document.getElementById("verifyBadge");
+      const detail = document.getElementById("verifyDetail");
+      try {
+        const resp = await fetch("/audit/verify");
+        const data = await resp.json();
+        if (data.valid) {
+          badge.className = "badge badge-ok";
+          badge.textContent = "LOG INTACT";
+          detail.textContent = `${data.reason} (head: ${String(data.head_hash).slice(0, 12)}...)`;
+        } else {
+          badge.className = "badge badge-bad";
+          badge.textContent = "TAMPER DETECTED";
+          detail.textContent = data.reason;
+        }
+      } catch (err) {
+        badge.className = "badge badge-bad";
+        badge.textContent = "CHECK FAILED";
+        detail.textContent = `Could not verify log: ${err.message}`;
+      }
+    }
+
     document.getElementById("stopAllBtn").addEventListener("click", () => adminPost("/admin/stop-all"));
     document.getElementById("resumeAllBtn").addEventListener("click", () => adminPost("/admin/resume-all"));
     document.getElementById("refreshBtn").addEventListener("click", refreshAll);
+    document.getElementById("verifyLogBtn").addEventListener("click", verifyAuditLog);
 
     refreshAll();
     setInterval(refreshAll, 5000);
