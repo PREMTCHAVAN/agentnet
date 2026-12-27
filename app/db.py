@@ -7,6 +7,8 @@ Private keys are never stored in this database.
 import json
 import os
 import sqlite3
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -28,10 +30,18 @@ def get_db_path(db_path: str | Path | None = None) -> Path:
     return Path(env_path) if env_path else DEFAULT_DB_PATH
 
 
-def get_connection(db_path: str | Path | None = None) -> sqlite3.Connection:
+@contextmanager
+def get_connection(db_path: str | Path | None = None) -> Iterator[sqlite3.Connection]:
     conn = sqlite3.connect(get_db_path(db_path))
     conn.row_factory = sqlite3.Row
-    return conn
+    try:
+        yield conn
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
 
 
 def init_db(db_path: str | Path | None = None) -> None:

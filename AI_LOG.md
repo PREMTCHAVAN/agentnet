@@ -70,3 +70,15 @@ Truthful log of how AI was used during AgentNet, including mistakes and changes.
   - **Double-count edge case:** A verified task pass gives `+5` AND a positive review with that receipt can add a shrunk `+2` from the same pair. Kept this way so both task verification and review logic visibly respond, while still capping collusion quickly (`+5 -> +2 -> +1 -> +0`).
   - **Negative review penalty:** A trusted *or* untrusted task requester who submits a `rating <= 2` review on a verified task currently triggers `-15` (a bad requester could grief a good worker once per verified task). Worth tightening or flagging honestly!
   - **Still pending:** Human stop button, single HTML dashboard, and standalone runnable scripts for all 3 attacks (Impersonation, Fake reviews, Bad work).
+
+## Step 5 — Runnable Attack Scripts (2026-12-27)
+- **What AI was used for:** Adding `attacks/impersonation.py`, `attacks/fake_reviews.py`, `attacks/bad_work.py`, and smoke tests in `tests/test_attacks.py` (35 total passing). Each script uses an isolated temp DB, prints what was tried, exact server responses, reputation before/after, and an honest verdict.
+- **What AI got wrong / bug caught:**
+  - `app/db.py`'s `get_connection()` used `with sqlite3.connect(...) as conn:`, which commits/rolls back but does **not** close the SQLite handle. On Windows, cleaning up `tempfile.TemporaryDirectory()` failed with `PermissionError: [WinError 32]`. Fixed cleanly by wrapping `get_connection()` in a `@contextmanager` that commits/rolls back and always calls `conn.close()` in `finally:`.
+- **What was changed or rejected:**
+  - Kept the real weaknesses exposed directly inside the attack scripts instead of hiding or silently patching them in this step:
+    - `attacks/fake_reviews.py` honestly reports **`PARTIALLY SUCCEEDED`**: positive self-inflation is blocked (`ShadeAnalyst: 20 -> 20`), but an untrusted Sybil leaving a `1/5` negative review on a verified task dropped honest `Analyst` from `50 -> 35`.
+    - `attacks/bad_work.py` honestly reports **`PARTIALLY BLOCKED`**: `BadCleaner`, `BadAnalyst`, and `BadReporter` all failed and dropped `20 -> 5` (`-15`), while `SneakyReporter` (right total + right top category + extra fabricated claim) slipped past the heuristic report checker (`20 -> 20`).
+- **Weaknesses / unfinished:**
+  - `attacks/impersonation.py` is **`BLOCKED`** (`Mallory: 20 -> 0`, `Cleaner: 50 -> 50`), though key scanning is `O(N)` and unregistered spoof spam can still add `rejected` audit rows.
+  - Still pending: human stop button + single HTML dashboard, and final one-page writeup/submission polish. (We can also decide whether to fix the untrusted negative review griefing and tighten the report checker, or leave them documented.)
