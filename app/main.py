@@ -436,79 +436,42 @@ def submit_task(
             )
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
-    # Re-check stop state mid-task before saving completion or awarding reputation.
-    if db.is_global_stopped() or (db.get_agent_by_id(sender["id"]) or {}).get("stopped") or (
-        db.get_agent_by_id(receiver["id"]) or {}
-    ).get("stopped"):
-        abort_reason = "Task aborted mid-task because a human stopped the network or a participating agent."
-        db.create_task(
-            sender_id=sender["id"],
-            receiver_id=receiver["id"],
-            parent_task_id=payload.parent_task_id,
-            stage=payload.stage,
-            input_data=payload.payload,
-            output_data=None,
-            status="stopped_mid_task",
-            verified=False,
-            receipt_id=None,
-            note=abort_reason,
-        )
-        db.record_audit(
-            actor=sender["name"],
-            action="POST /tasks",
-            outcome="stopped",
-            reason=abort_reason,
-        )
-        raise HTTPException(status_code=status.HTTP_423_LOCKED, detail=abort_reason)
-
     verified, check_reason = verify_stage_output(payload.stage, original_csv, output_data)
     receipt_id = uuid.uuid4().hex if verified else None
-    task_status = "verified" if verified else "failed_verification"
     note = f"{worker_note} Checker: {check_reason}"
 
-    task = db.create_task(
+    task, event, aborted = db.complete_task_if_active(
         sender_id=sender["id"],
         receiver_id=receiver["id"],
         parent_task_id=payload.parent_task_id,
         stage=payload.stage,
         input_data=payload.payload,
         output_data=output_data,
-        status=task_status,
         verified=verified,
         receipt_id=receipt_id,
         note=note,
+        check_reason=check_reason,
     )
+    if aborted:
+        db.record_audit(
+            actor=sender["name"],
+            action="POST /tasks",
+            outcome="stopped",
+            reason=task["note"],
+        )
+        raise HTTPException(status_code=status.HTTP_423_LOCKED, detail=task["note"])
 
     if verified:
-        delta, gain_reason = _compute_gain(sender, receiver, base_gain=db.PASS_GAIN)
-        event = db.apply_reputation_event(
-            agent_id=receiver["id"],
-            delta=delta,
-            source="verification",
-            actor_id=sender["id"],
-            actor_name=sender["name"],
-            task_id=task["id"],
-            reason=f"Task {task['id']} ({payload.stage}) passed verification. {gain_reason}",
-        )
         db.record_audit(
             actor=sender["name"],
             action="POST /tasks",
             outcome="accepted",
             reason=(
                 f"Task {task['id']} ({payload.stage}) {sender['name']} -> {receiver['name']} VERIFIED "
-                f"(receipt={receipt_id[:10]}..., rep {event['old_score']}->{event['new_score']})."
+                f"(rep {event['old_score']}->{event['new_score']})."
             ),
         )
     else:
-        event = db.apply_reputation_event(
-            agent_id=receiver["id"],
-            delta=-db.FAIL_PENALTY,
-            source="verification",
-            actor_id=sender["id"],
-            actor_name=sender["name"],
-            task_id=task["id"],
-            reason=f"Task {task['id']} ({payload.stage}) FAILED verification (-{db.FAIL_PENALTY}): {check_reason}",
-        )
         db.record_audit(
             actor=sender["name"],
             action="POST /tasks",
@@ -641,22 +604,60 @@ def admin_resume_all() -> dict[str, Any]:
     return {"global_stopped": False}
 
 
-@app.get("/tasks", response_model=list[TaskOut])
+class PublicTaskOut(BaseModel):
+    id: int
+    sender_id: int
+    receiver_id: int
+    parent_task_id: int | None
+    stage: str
+    input_data: dict[str, Any]
+    output_data: dict[str, Any] | None
+    status: str
+    verified: bool
+    note: str
+    created_at: str
+
+
+class PublicReviewOut(BaseModel):
+    id: int
+    task_id: int
+    reviewer_id: int
+    target_id: int
+    rating: int
+    comment: str
+    ignored: bool
+    score_delta: int
+    reason: str
+    created_at: str
+
+
+def _public_task(task: dict[str, Any]) -> dict[str, Any]:
+    cleaned_input = {k: v for k, v in task["input_data"].items() if k != "csv_text"}
+    public = {k: v for k, v in task.items() if k != "receipt_id"}
+    public["input_data"] = cleaned_input
+    return public
+
+
+def _public_review(review: dict[str, Any]) -> dict[str, Any]:
+    return {k: v for k, v in review.items() if k != "receipt_id"}
+
+
+@app.get("/tasks", response_model=list[PublicTaskOut])
 def list_tasks() -> list[dict]:
-    return db.list_tasks()
+    return [_public_task(t) for t in db.list_tasks()]
 
 
-@app.get("/tasks/{task_id}", response_model=TaskOut)
+@app.get("/tasks/{task_id}", response_model=PublicTaskOut)
 def get_task(task_id: int) -> dict:
     task = db.get_task_by_id(task_id)
     if task is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Task not found.")
-    return task
+    return _public_task(task)
 
 
-@app.get("/reviews", response_model=list[ReviewOut])
+@app.get("/reviews", response_model=list[PublicReviewOut])
 def list_reviews() -> list[dict]:
-    return db.list_reviews()
+    return [_public_review(r) for r in db.list_reviews()]
 
 
 @app.get("/reputation-events", response_model=list[ReputationEventOut])

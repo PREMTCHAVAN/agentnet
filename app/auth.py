@@ -110,15 +110,6 @@ async def verify_agent_request(request: Request) -> dict:
     if claimed is None:
         _reject(status.HTTP_401_UNAUTHORIZED, action, "Unknown agent ID.", actor=str(agent_id))
 
-    if claimed["stopped"]:
-        _reject(
-            status.HTTP_423_LOCKED,
-            action,
-            f"Agent '{claimed['name']}' is stopped by a human operator and cannot act.",
-            actor=claimed["name"],
-            outcome="stopped",
-        )
-
     try:
         ts = int(timestamp_raw)
     except ValueError:
@@ -178,6 +169,16 @@ async def verify_agent_request(request: Request) -> dict:
             action,
             "Invalid signature.",
             actor=claimed["name"],
+        )
+
+    # Return 423 only after signature/impersonation checks so spoofers cannot hide behind a stopped victim.
+    if claimed["stopped"]:
+        _reject(
+            status.HTTP_423_LOCKED,
+            action,
+            f"Agent '{claimed['name']}' is stopped by a human operator and cannot act.",
+            actor=claimed["name"],
+            outcome="stopped",
         )
 
     # Check nonce only after verifying signature so bad actors cannot poison valid nonces.

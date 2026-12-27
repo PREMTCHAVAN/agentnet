@@ -72,7 +72,11 @@ def verify_stage_output(
                 False,
                 f"Summary mismatch (got {submitted_summary}, expected {expected_clean['summary']}).",
             )
-        return True, "Independently verified cleaned rows and summary against original CSV."
+        if output.get("dropped_rows") != expected_clean["dropped_rows"]:
+            return False, "Dropped rows or reasons do not match original CSV rules."
+        if output.get("rules_applied") != expected_clean["rules_applied"]:
+            return False, "rules_applied does not match the required cleaning rules."
+        return True, "Independently verified cleaned rows, dropped rows, rules, and summary against original CSV."
 
     expected_analysis = workers.analyze_expenses(expected_clean["cleaned_rows"])
 

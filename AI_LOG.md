@@ -110,3 +110,21 @@ Truthful log of how AI was used during AgentNet, including mistakes and changes.
   - Concurrent writers could race when reading the latest `entry_hash` without `BEGIN IMMEDIATE` (fine for single-process hackathon demo, noted honestly).
   - `reputation_events` is not hash-chained yet (only `audit_log` is).
   - Still open from Step 5 (documented honestly): untrusted negative review griefing and heuristic report check. Still pending: final one-page writeup for submission.
+
+## Step 8 — Security Audit & 5 Targeted Fixes (2026-12-28)
+- **What AI was used for:** Auditing the codebase as a strict judge/attacker (no code changes during audit), then fixing only the 5 requested items one at a time with a failing test first in `tests/test_fixes.py`:
+  1. `app/checker.py`: verify `dropped_rows` (including reasons) and `rules_applied` against the original CSV.
+  2. `app/auth.py`: run signature + impersonation checks before returning `423` for a stopped agent (never penalizing the claimed agent).
+  3. `app/db.py` + `app/main.py`: `complete_task_if_active()` runs stopped check, task insert, and reputation update inside one `BEGIN IMMEDIATE` transaction.
+  4. `app/db.py`: `record_audit()` and `apply_reputation_event()` use `BEGIN IMMEDIATE`; every reputation change is appended to the hash-chained `audit_log`; `build_timeline()` caps failed-auth rows so spoof floods cannot push real events off the dashboard.
+  5. `app/main.py` + `app/static/index.html`: public `GET /tasks`, `GET /tasks/{id}`, and `GET /reviews` strip `csv_text` and `receipt_id` (authenticated `POST` responses still return the caller's receipt).
+  - Ran full suite (`51 passed`) and all 3 attack scripts (`impersonation.py`: `BLOCKED`; `fake_reviews.py`: `PARTIALLY SUCCEEDED`; `bad_work.py`: `PARTIALLY BLOCKED`).
+- **What AI got wrong / caught during this step:**
+  - In the first draft of Fix #4's failing test, the reason string was `"Check BEGIN IMMEDIATE"` and the assertion checked `"BEGIN IMMEDIATE" in stmt.upper()`, which accidentally matched the bound SQL parameter text instead of an actual `BEGIN IMMEDIATE` statement. Caught immediately, changed the reason string to `"audit append test"` and assertion to `stmt.strip().upper().startswith("BEGIN IMMEDIATE")`, verified it failed, then patched.
+  - In the first draft of Fix #5's test, accidentally asserted `"Metro Rail" not in text` on `GET /tasks/{id}` even though `output_data["cleaned_rows"]` legitimately contains vendor names; tightened the test to check `csv_text`, `receipt_id`, and the raw receipt value.
+- **What was changed or rejected:**
+  - Did **not** refactor unrelated code and intentionally left other audit findings untouched (only the 5 requested items were changed).
+- **Weaknesses / still intentionally unfixed:**
+  - Critical finding still open: `X-Agent-Id` is not inside the signed message (`build_signing_message`), so intercepting honest agent `C`'s valid request and changing `X-Agent-Id` to `A` can still falsely penalize `C` by `-20`.
+  - High findings still open: case-sensitive `owner` comparison (`"team-data"` vs `"Team-Data"`), untrusted negative review griefing (`fake_reviews.py`), whitewashing/self-reported `owner`/no proof-of-key-possession at signup, heuristic report checker (`bad_work.py`), and trivial CSV farming across colluding trusted accounts.
+  - Also still open: no external anchor for `head_hash`, no rate limit on admin token guessing, query strings not signed, `used_nonces` not pruned, and timeline sort mixes `audit_log.id` and `reputation_events.id` on same-second timestamps.

@@ -328,8 +328,11 @@ def apply_reputation_event(
     task_id: int | None = None,
     db_path: str | Path | None = None,
 ) -> dict[str, Any]:
-    """Update an agent's reputation (0-100) and record the reason in reputation_events."""
-    with get_connection(db_path) as conn:
+    """Update an agent's reputation (0-100) and record it in both tables in one BEGIN IMMEDIATE tx."""
+    conn = sqlite3.connect(get_db_path(db_path), isolation_level=None)
+    conn.row_factory = sqlite3.Row
+    try:
+        conn.execute("BEGIN IMMEDIATE")
         row = conn.execute(
             "SELECT name, reputation FROM agents WHERE id = ?", (agent_id,)
         ).fetchone()
@@ -360,10 +363,25 @@ def apply_reputation_event(
                 reason,
             ),
         )
+        _append_audit_in_tx(
+            conn,
+            action=f"reputation ({source})",
+            outcome=f"{old_score} -> {new_score} ({applied_delta:+d})",
+            reason=reason,
+            actor=row["name"],
+            actual_signer=actor_name,
+        )
         event_row = conn.execute(
             "SELECT * FROM reputation_events WHERE id = ?", (cursor.lastrowid,)
         ).fetchone()
-    return dict(event_row)
+        conn.execute("COMMIT")
+        return dict(event_row)
+    except Exception:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+        raise
+    finally:
+        conn.close()
 
 
 def list_reputation_events(db_path: str | Path | None = None) -> list[dict[str, Any]]:
@@ -412,6 +430,36 @@ def _compute_audit_hash(
     return hashlib.sha256(canonical).hexdigest()
 
 
+def _append_audit_in_tx(
+    conn: sqlite3.Connection,
+    action: str,
+    outcome: str,
+    reason: str,
+    actor: str | None = None,
+    actual_signer: str | None = None,
+) -> dict[str, Any]:
+    """Append a hash-chained audit_log row inside an active BEGIN IMMEDIATE transaction."""
+    created_at = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+    last = conn.execute(
+        "SELECT entry_hash FROM audit_log ORDER BY id DESC LIMIT 1"
+    ).fetchone()
+    prev_hash = last["entry_hash"] if last and last["entry_hash"] else GENESIS_HASH
+    entry_hash = _compute_audit_hash(
+        prev_hash, actor, actual_signer, action, outcome, reason, created_at
+    )
+    cursor = conn.execute(
+        """
+        INSERT INTO audit_log (
+            actor, actual_signer, action, outcome, reason, created_at, prev_hash, entry_hash
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (actor, actual_signer, action, outcome, reason, created_at, prev_hash, entry_hash),
+    )
+    row = conn.execute("SELECT * FROM audit_log WHERE id = ?", (cursor.lastrowid,)).fetchone()
+    return dict(row)
+
+
 def record_audit(
     action: str,
     outcome: str,
@@ -420,27 +468,20 @@ def record_audit(
     actual_signer: str | None = None,
     db_path: str | Path | None = None,
 ) -> dict[str, Any]:
-    """Append a hash-chained event to audit_log so tampering is detectable."""
-    created_at = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
-    with get_connection(db_path) as conn:
-        last = conn.execute(
-            "SELECT entry_hash FROM audit_log ORDER BY id DESC LIMIT 1"
-        ).fetchone()
-        prev_hash = last["entry_hash"] if last and last["entry_hash"] else GENESIS_HASH
-        entry_hash = _compute_audit_hash(
-            prev_hash, actor, actual_signer, action, outcome, reason, created_at
-        )
-        cursor = conn.execute(
-            """
-            INSERT INTO audit_log (
-                actor, actual_signer, action, outcome, reason, created_at, prev_hash, entry_hash
-            )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (actor, actual_signer, action, outcome, reason, created_at, prev_hash, entry_hash),
-        )
-        row = conn.execute("SELECT * FROM audit_log WHERE id = ?", (cursor.lastrowid,)).fetchone()
-    return dict(row)
+    """Append a hash-chained event to audit_log inside a BEGIN IMMEDIATE transaction."""
+    conn = sqlite3.connect(get_db_path(db_path), isolation_level=None)
+    conn.row_factory = sqlite3.Row
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        entry = _append_audit_in_tx(conn, action, outcome, reason, actor, actual_signer)
+        conn.execute("COMMIT")
+        return entry
+    except Exception:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+        raise
+    finally:
+        conn.close()
 
 
 def verify_audit_log(db_path: str | Path | None = None) -> dict[str, Any]:
@@ -571,6 +612,176 @@ def get_task_by_receipt(receipt_id: str, db_path: str | Path | None = None) -> d
     return _row_to_task(row) if row else None
 
 
+def complete_task_if_active(
+    sender_id: int,
+    receiver_id: int,
+    parent_task_id: int | None,
+    stage: str,
+    input_data: dict[str, Any],
+    output_data: dict[str, Any],
+    verified: bool,
+    receipt_id: str | None,
+    note: str,
+    check_reason: str,
+    base_gain: int = PASS_GAIN,
+    fail_penalty: int = FAIL_PENALTY,
+    trusted_threshold: int = TRUSTED_THRESHOLD,
+    db_path: str | Path | None = None,
+) -> tuple[dict[str, Any], dict[str, Any] | None, bool]:
+    """Atomically check stop flags, insert the task, and apply reputation in one BEGIN IMMEDIATE tx.
+
+    Returns (task_dict, reputation_event_or_None, aborted_by_stop).
+    """
+    conn = sqlite3.connect(get_db_path(db_path), isolation_level=None)
+    conn.row_factory = sqlite3.Row
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        global_row = conn.execute(
+            "SELECT value FROM system_state WHERE key = 'global_stopped'"
+        ).fetchone()
+        sender_row = conn.execute(
+            "SELECT id, name, owner, reputation, stopped FROM agents WHERE id = ?",
+            (sender_id,),
+        ).fetchone()
+        receiver_row = conn.execute(
+            "SELECT id, name, owner, reputation, stopped FROM agents WHERE id = ?",
+            (receiver_id,),
+        ).fetchone()
+
+        is_stopped = (
+            bool(global_row and global_row["value"] == "1")
+            or sender_row is None
+            or receiver_row is None
+            or bool(sender_row["stopped"])
+            or bool(receiver_row["stopped"])
+        )
+        if is_stopped:
+            abort_reason = "Task aborted mid-task because a human stopped the network or a participating agent."
+            cursor = conn.execute(
+                """
+                INSERT INTO tasks (
+                    sender_id, receiver_id, parent_task_id, stage,
+                    input_data, output_data, status, verified, receipt_id, note
+                )
+                VALUES (?, ?, ?, ?, ?, NULL, 'stopped_mid_task', 0, NULL, ?)
+                """,
+                (sender_id, receiver_id, parent_task_id, stage, json.dumps(input_data), abort_reason),
+            )
+            task_row = conn.execute("SELECT * FROM tasks WHERE id = ?", (cursor.lastrowid,)).fetchone()
+            conn.execute("COMMIT")
+            return _row_to_task(task_row), None, True
+
+        task_status = "verified" if verified else "failed_verification"
+        cursor = conn.execute(
+            """
+            INSERT INTO tasks (
+                sender_id, receiver_id, parent_task_id, stage,
+                input_data, output_data, status, verified, receipt_id, note
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                sender_id,
+                receiver_id,
+                parent_task_id,
+                stage,
+                json.dumps(input_data),
+                json.dumps(output_data),
+                task_status,
+                int(verified),
+                receipt_id,
+                note,
+            ),
+        )
+        task_id = cursor.lastrowid
+        task_row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+
+        if verified:
+            if sender_row["owner"] == receiver_row["owner"]:
+                delta = 0
+                rep_reason = (
+                    f"Task {task_id} ({stage}) passed verification. "
+                    f"Same-owner gain ignored ({sender_row['owner']} -> {receiver_row['owner']})."
+                )
+            elif int(sender_row["reputation"]) < trusted_threshold:
+                delta = 0
+                rep_reason = (
+                    f"Task {task_id} ({stage}) passed verification. "
+                    f"Requester {sender_row['name']} is not yet trusted "
+                    f"(reputation {sender_row['reputation']} < {trusted_threshold}); gain is +0."
+                )
+            else:
+                prior_gains = int(
+                    conn.execute(
+                        "SELECT COUNT(*) AS cnt FROM reputation_events "
+                        "WHERE actor_id = ? AND agent_id = ? AND delta > 0",
+                        (sender_id, receiver_id),
+                    ).fetchone()["cnt"]
+                )
+                delta = base_gain // (2 ** prior_gains)
+                if prior_gains == 0:
+                    rep_reason = (
+                        f"Task {task_id} ({stage}) passed verification. "
+                        f"Trusted requester {sender_row['name']} ({sender_row['reputation']}) "
+                        f"-> first verified gain (+{delta})."
+                    )
+                else:
+                    rep_reason = (
+                        f"Task {task_id} ({stage}) passed verification. "
+                        f"Trusted requester {sender_row['name']} ({sender_row['reputation']}) "
+                        f"-> repeated pair #{prior_gains + 1}, gain shrunk to +{delta}."
+                    )
+        else:
+            delta = -fail_penalty
+            rep_reason = (
+                f"Task {task_id} ({stage}) FAILED verification (-{fail_penalty}): {check_reason}"
+            )
+
+        old_score = int(receiver_row["reputation"])
+        new_score = max(MIN_REPUTATION, min(MAX_REPUTATION, old_score + delta))
+        applied_delta = new_score - old_score
+        conn.execute("UPDATE agents SET reputation = ? WHERE id = ?", (new_score, receiver_id))
+        ev_cursor = conn.execute(
+            """
+            INSERT INTO reputation_events (
+                agent_id, agent_name, source, actor_id, actor_name,
+                task_id, delta, old_score, new_score, reason
+            )
+            VALUES (?, ?, 'verification', ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                receiver_id,
+                receiver_row["name"],
+                sender_id,
+                sender_row["name"],
+                task_id,
+                applied_delta,
+                old_score,
+                new_score,
+                rep_reason,
+            ),
+        )
+        _append_audit_in_tx(
+            conn,
+            action="reputation (verification)",
+            outcome=f"{old_score} -> {new_score} ({applied_delta:+d})",
+            reason=rep_reason,
+            actor=receiver_row["name"],
+            actual_signer=sender_row["name"],
+        )
+        ev_row = conn.execute(
+            "SELECT * FROM reputation_events WHERE id = ?", (ev_cursor.lastrowid,)
+        ).fetchone()
+        conn.execute("COMMIT")
+        return _row_to_task(task_row), dict(ev_row), False
+    except Exception:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+        raise
+    finally:
+        conn.close()
+
+
 def create_review(
     task_id: int,
     receipt_id: str,
@@ -621,10 +832,44 @@ def list_reviews(db_path: str | Path | None = None) -> list[dict[str, Any]]:
     return result
 
 
+_FAILED_AUTH_REASONS = (
+    "Missing required signature headers",
+    "X-Nonce cannot be blank.",
+    "X-Agent-Id must be an integer.",
+    "Unknown agent ID.",
+    "X-Timestamp must be an integer Unix timestamp.",
+    "Signature timestamp is outside the allowed",
+    "Invalid signature.",
+    "Replayed nonce:",
+    "Invalid or missing X-Admin-Token.",
+)
+MAX_FAILED_AUTH_IN_TIMELINE = 20
+
+
+def _is_failed_auth_entry(item: dict[str, Any]) -> bool:
+    if item["outcome"] != "rejected":
+        return False
+    reason = item["reason"] or ""
+    return any(reason.startswith(prefix) for prefix in _FAILED_AUTH_REASONS)
+
+
 def build_timeline(limit: int = 200, db_path: str | Path | None = None) -> list[dict[str, Any]]:
-    """Combine audit log, reputation changes, and tasks into one newest-first timeline."""
+    """Combine audit log and reputation changes into one newest-first timeline.
+
+    Caps failed-auth noise so spoof/auth floods cannot push real events off the dashboard.
+    """
+    all_audit = list_audit_logs(db_path)
+    regular_audit: list[dict[str, Any]] = []
+    failed_auth_audit: list[dict[str, Any]] = []
+    for item in all_audit:
+        if _is_failed_auth_entry(item):
+            if len(failed_auth_audit) < MAX_FAILED_AUTH_IN_TIMELINE:
+                failed_auth_audit.append(item)
+        else:
+            regular_audit.append(item)
+
     events: list[dict[str, Any]] = []
-    for item in list_audit_logs(db_path):
+    for item in regular_audit + failed_auth_audit:
         events.append(
             {
                 "kind": "audit",
@@ -651,4 +896,13 @@ def build_timeline(limit: int = 200, db_path: str | Path | None = None) -> list[
             }
         )
     events.sort(key=lambda e: (e["created_at"], e["sort_id"]), reverse=True)
-    return events[:limit]
+    # Guarantee real (non-failed-auth) events keep their slots even if limit is tight.
+    if len(events) <= limit:
+        return events
+    non_auth = [e for e in events if not (e["kind"] == "audit" and _is_failed_auth_entry(e))]
+    auth_only = [e for e in events if e["kind"] == "audit" and _is_failed_auth_entry(e)]
+    kept = non_auth[:limit]
+    remaining = max(0, limit - len(kept))
+    kept.extend(auth_only[:remaining])
+    kept.sort(key=lambda e: (e["created_at"], e["sort_id"]), reverse=True)
+    return kept

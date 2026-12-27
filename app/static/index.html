@@ -341,7 +341,7 @@
         statusTd.appendChild(el("span", badgeClass(t.status), t.status));
         tr.appendChild(statusTd);
 
-        tr.appendChild(el("td", "small", t.receipt_id ? `${t.receipt_id.slice(0, 10)}...` : "none"));
+        tr.appendChild(el("td", "small", t.verified ? "verified" : "none"));
 
         const noteTd = el("td", "", t.note);
         if (t.output_data && t.output_data.report_text) {
