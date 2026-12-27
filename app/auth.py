@@ -92,11 +92,21 @@ async def verify_agent_request(request: Request) -> dict:
             if other["id"] == claimed["id"]:
                 continue
             if verify_signature(other["public_key"], message, signature_raw):
-                new_score = db.adjust_reputation(other["id"], -IMPERSONATION_PENALTY)
+                event = db.apply_reputation_event(
+                    agent_id=other["id"],
+                    delta=-IMPERSONATION_PENALTY,
+                    source="impersonation",
+                    actor_id=other["id"],
+                    actor_name=other["name"],
+                    reason=(
+                        f"Impersonation: signed a request claiming to be {claimed['name']} "
+                        f"(-{IMPERSONATION_PENALTY})."
+                    ),
+                )
                 reason = (
                     f"Impersonation detected: {other['name']} signed a request claiming to be "
                     f"{claimed['name']}. Penalized {other['name']} by -{IMPERSONATION_PENALTY} "
-                    f"(new reputation: {new_score}). {claimed['name']} was not penalized."
+                    f"(new reputation: {event['new_score']}). {claimed['name']} was not penalized."
                 )
                 _reject(
                     status.HTTP_403_FORBIDDEN,

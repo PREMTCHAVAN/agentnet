@@ -59,6 +59,9 @@ def seed_agents(
             skills=spec["skills"],
             permissions=spec["permissions"],
             public_key=public_b64,
+            # Seeded demo agents are initial trusted network anchors (>= TRUSTED_THRESHOLD).
+            # Newly registered agents always start at DEFAULT_REPUTATION (20).
+            reputation=db.SEEDED_TRUSTED_REPUTATION,
             db_path=db_path,
         )
         created.append(agent)

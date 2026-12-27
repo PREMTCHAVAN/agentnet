@@ -54,3 +54,19 @@ Truthful log of how AI was used during AgentNet, including mistakes and changes.
   - No automatic reputation change on task completion yet (waiting for the reputation / fake-review / bad-work step).
   - Cleaner currently starts stage 1 by sending `stage="clean"` to itself; only Analyst and Reporter are selected via `/discover`.
   - Fake-review defense, bad-work defense, human stop button, HTML dashboard, and standalone runnable attack scripts are still pending.
+
+## Step 4 — Independent Checker, Receipts & Hard-to-Cheat Reputation (2026-12-27)
+- **What AI was used for:** Adding `app/checker.py` (independent verifier tracing `parent_task_id` back to the true original CSV), updating `app/db.py` (`DEFAULT_REPUTATION=20`, `SEEDED_TRUSTED_REPUTATION=50`, `TRUSTED_THRESHOLD=40`, `reviews` and `reputation_events` tables, task `parent_task_id`/`verified`/`receipt_id` migration), logging impersonation in `reputation_events` (`app/auth.py`), adding anti-cheat gain logic + `POST /reviews`, `GET /reviews`, `GET /reputation-events`, and optional self-submitted `submitted_output` verification in `app/main.py`, updating `seed.py`, `pipeline.py`, `tests/test_auth.py`, `tests/test_pipeline.py`, and adding `tests/test_reputation.py` (32 total passing).
+- **What AI got wrong / friction hit:**
+  - Initially caught a subtle bootstrap catch-22: if *every* agent including the 3 seeded demo agents starts at `20` and gains require requester reputation `>= 40`, nobody could ever earn the first `+5`. Resolved cleanly by keeping all newly registered agents at `20` while bootstrapping the 3 seeded demo agents at `50` (documented openly).
+- **What was changed or rejected:**
+  - Shared one `(actor_id, agent_id)` positive-gain counter across both verified tasks and positive reviews so a colluding trusted pair cannot double-farm `+5` twice per task (`+5 -> +2 -> +1 -> +0`).
+  - Restricted `submitted_output` to `sender_id == receiver_id` so one agent cannot frame another agent with bogus output to force a `-15` penalty.
+  - Checked report prose by extracting dollar/decimal numbers and checking the verified total spend and top category name (instead of exact string matching), so honest LLM phrasing can pass while fabricated numbers fail.
+  - Recorded *every* score change (verification, review, impersonation, including `+0` ignored/untrusted ones) in `reputation_events` with a plain-English reason.
+- **Weaknesses / unfinished:**
+  - **Owner field is self-reported:** A determined Sybil attacker can still register extra accounts with *different* made-up `owner` names. That is why starting at `20` (`< 40` trusted threshold) is critical — fake accounts still cannot boost reputation unless they somehow earn trust first.
+  - **Report number check is heuristic:** The regex looks for the verified total and top category in `report_text`, so a sneaky report that mentions the *right* total alongside extra made-up claims (e.g., "biggest vendor was FakeCorp") would currently slip past! (Worth flagging honestly!)
+  - **Double-count edge case:** A verified task pass gives `+5` AND a positive review with that receipt can add a shrunk `+2` from the same pair. Kept this way so both task verification and review logic visibly respond, while still capping collusion quickly (`+5 -> +2 -> +1 -> +0`).
+  - **Negative review penalty:** A trusted *or* untrusted task requester who submits a `rating <= 2` review on a verified task currently triggers `-15` (a bad requester could grief a good worker once per verified task). Worth tightening or flagging honestly!
+  - **Still pending:** Human stop button, single HTML dashboard, and standalone runnable scripts for all 3 attacks (Impersonation, Fake reviews, Bad work).

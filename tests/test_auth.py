@@ -95,8 +95,8 @@ def test_tampered_body_rejected_without_penalizing_agent(env):
     resp = _send_ping(client, tampered_body, headers)
     assert resp.status_code == 401
 
-    # Agent A's reputation must stay untouched.
-    assert client.get(f"/agents/{agent_a['id']}").json()["reputation"] == 50
+    # Agent A's reputation must stay untouched (new agents start at 20).
+    assert client.get(f"/agents/{agent_a['id']}").json()["reputation"] == 20
     assert client.get("/audit").json()[0]["outcome"] == "rejected"
 
 
@@ -110,7 +110,7 @@ def test_wrong_method_or_path_signature_rejected(env):
     wrong_path = make_auth_headers(agent_a["id"], priv_a, "POST", "/agent/other", body)
     assert _send_ping(client, body, wrong_path).status_code == 401
 
-    assert client.get(f"/agents/{agent_a['id']}").json()["reputation"] == 50
+    assert client.get(f"/agents/{agent_a['id']}").json()["reputation"] == 20
 
 
 def test_unregistered_key_rejected_without_penalizing_claimed_agent(env):
@@ -121,7 +121,7 @@ def test_unregistered_key_rejected_without_penalizing_claimed_agent(env):
 
     resp = _send_ping(client, body, headers)
     assert resp.status_code == 401
-    assert client.get(f"/agents/{agent_a['id']}").json()["reputation"] == 50
+    assert client.get(f"/agents/{agent_a['id']}").json()["reputation"] == 20
 
     log = client.get("/audit").json()[0]
     assert log["outcome"] == "rejected"
@@ -183,8 +183,13 @@ def test_impersonation_by_registered_agent_logs_and_penalizes_b_never_a(env):
     updated_a = client.get(f"/agents/{agent_a['id']}").json()
     updated_b = client.get(f"/agents/{agent_b['id']}").json()
 
-    assert updated_a["reputation"] == 50
-    assert updated_b["reputation"] == 50 - IMPERSONATION_PENALTY
+    assert updated_a["reputation"] == 20
+    assert updated_b["reputation"] == max(0, 20 - IMPERSONATION_PENALTY)
+
+    rep_events = client.get("/reputation-events").json()
+    assert rep_events[0]["agent_name"] == "AgentB"
+    assert rep_events[0]["source"] == "impersonation"
+    assert "Impersonation" in rep_events[0]["reason"]
 
     log = client.get("/audit").json()[0]
     assert log["outcome"] == "impersonation_detected"

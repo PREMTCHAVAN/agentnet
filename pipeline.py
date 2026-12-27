@@ -85,6 +85,7 @@ def run_pipeline(
         "/tasks",
         {
             "receiver_id": analyst["id"],
+            "parent_task_id": clean_task["id"],
             "stage": "analyze",
             "payload": {"cleaned_rows": clean_task["output_data"]["cleaned_rows"]},
         },
@@ -107,6 +108,7 @@ def run_pipeline(
         "/tasks",
         {
             "receiver_id": reporter["id"],
+            "parent_task_id": analyze_task["id"],
             "stage": "report",
             "payload": {
                 "analysis": analyze_task["output_data"],

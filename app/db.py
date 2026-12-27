@@ -11,9 +11,13 @@ from pathlib import Path
 from typing import Any
 
 DEFAULT_DB_PATH = Path(__file__).resolve().parent.parent / "agentnet.db"
-DEFAULT_REPUTATION = 50
+DEFAULT_REPUTATION = 20
+SEEDED_TRUSTED_REPUTATION = 50
+TRUSTED_THRESHOLD = 40
 MIN_REPUTATION = 0
 MAX_REPUTATION = 100
+PASS_GAIN = 5
+FAIL_PENALTY = 15
 
 
 def get_db_path(db_path: str | Path | None = None) -> Path:
@@ -42,15 +46,15 @@ def init_db(db_path: str | Path | None = None) -> None:
                 skills TEXT NOT NULL,
                 permissions TEXT NOT NULL,
                 public_key TEXT NOT NULL UNIQUE,
-                reputation INTEGER NOT NULL DEFAULT 50,
+                reputation INTEGER NOT NULL DEFAULT 20,
                 created_at TEXT NOT NULL DEFAULT (datetime('now'))
             )
             """
         )
 
-        # Lightweight upgrade path for agentnet.db created in Step 1.
-        columns = {row["name"] for row in conn.execute("PRAGMA table_info(agents)").fetchall()}
-        if "reputation" not in columns:
+        # Lightweight upgrade path for older agentnet.db files.
+        agent_cols = {row["name"] for row in conn.execute("PRAGMA table_info(agents)").fetchall()}
+        if "reputation" not in agent_cols:
             conn.execute(
                 f"ALTER TABLE agents ADD COLUMN reputation INTEGER NOT NULL DEFAULT {DEFAULT_REPUTATION}"
             )
@@ -86,11 +90,59 @@ def init_db(db_path: str | Path | None = None) -> None:
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 sender_id INTEGER NOT NULL,
                 receiver_id INTEGER NOT NULL,
+                parent_task_id INTEGER,
                 stage TEXT NOT NULL,
                 input_data TEXT NOT NULL,
                 output_data TEXT,
                 status TEXT NOT NULL,
+                verified INTEGER NOT NULL DEFAULT 0,
+                receipt_id TEXT UNIQUE,
                 note TEXT NOT NULL,
+                created_at TEXT NOT NULL DEFAULT (datetime('now'))
+            )
+            """
+        )
+
+        task_cols = {row["name"] for row in conn.execute("PRAGMA table_info(tasks)").fetchall()}
+        if "parent_task_id" not in task_cols:
+            conn.execute("ALTER TABLE tasks ADD COLUMN parent_task_id INTEGER")
+        if "verified" not in task_cols:
+            conn.execute("ALTER TABLE tasks ADD COLUMN verified INTEGER NOT NULL DEFAULT 0")
+        if "receipt_id" not in task_cols:
+            conn.execute("ALTER TABLE tasks ADD COLUMN receipt_id TEXT")
+
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS reviews (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                task_id INTEGER NOT NULL UNIQUE,
+                receipt_id TEXT NOT NULL,
+                reviewer_id INTEGER NOT NULL,
+                target_id INTEGER NOT NULL,
+                rating INTEGER NOT NULL,
+                comment TEXT NOT NULL,
+                ignored INTEGER NOT NULL DEFAULT 0,
+                score_delta INTEGER NOT NULL DEFAULT 0,
+                reason TEXT NOT NULL,
+                created_at TEXT NOT NULL DEFAULT (datetime('now'))
+            )
+            """
+        )
+
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS reputation_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                agent_id INTEGER NOT NULL,
+                agent_name TEXT NOT NULL,
+                source TEXT NOT NULL,
+                actor_id INTEGER,
+                actor_name TEXT,
+                task_id INTEGER,
+                delta INTEGER NOT NULL,
+                old_score INTEGER NOT NULL,
+                new_score INTEGER NOT NULL,
+                reason TEXT NOT NULL,
                 created_at TEXT NOT NULL DEFAULT (datetime('now'))
             )
             """
@@ -117,16 +169,17 @@ def create_agent(
     skills: list[str],
     permissions: list[str],
     public_key: str,
+    reputation: int = DEFAULT_REPUTATION,
     db_path: str | Path | None = None,
 ) -> dict[str, Any]:
     """Insert a new agent row and return the saved public profile."""
     with get_connection(db_path) as conn:
         cursor = conn.execute(
             """
-            INSERT INTO agents (name, owner, skills, permissions, public_key)
-            VALUES (?, ?, ?, ?, ?)
+            INSERT INTO agents (name, owner, skills, permissions, public_key, reputation)
+            VALUES (?, ?, ?, ?, ?, ?)
             """,
-            (name, owner, json.dumps(skills), json.dumps(permissions), public_key),
+            (name, owner, json.dumps(skills), json.dumps(permissions), public_key, reputation),
         )
         agent_id = cursor.lastrowid
         row = conn.execute("SELECT * FROM agents WHERE id = ?", (agent_id,)).fetchone()
@@ -166,6 +219,78 @@ def adjust_reputation(
         conn.execute("UPDATE agents SET reputation = ? WHERE id = ?", (new_score, agent_id))
         conn.commit()
     return new_score
+
+
+def count_positive_gains_for_pair(
+    actor_id: int,
+    target_id: int,
+    db_path: str | Path | None = None,
+) -> int:
+    """Count prior positive score changes given from actor_id to target_id."""
+    with get_connection(db_path) as conn:
+        row = conn.execute(
+            """
+            SELECT COUNT(*) AS cnt FROM reputation_events
+            WHERE actor_id = ? AND agent_id = ? AND delta > 0
+            """,
+            (actor_id, target_id),
+        ).fetchone()
+    return int(row["cnt"])
+
+
+def apply_reputation_event(
+    agent_id: int,
+    delta: int,
+    source: str,
+    reason: str,
+    actor_id: int | None = None,
+    actor_name: str | None = None,
+    task_id: int | None = None,
+    db_path: str | Path | None = None,
+) -> dict[str, Any]:
+    """Update an agent's reputation (0-100) and record the reason in reputation_events."""
+    with get_connection(db_path) as conn:
+        row = conn.execute(
+            "SELECT name, reputation FROM agents WHERE id = ?", (agent_id,)
+        ).fetchone()
+        if row is None:
+            raise ValueError(f"Agent {agent_id} not found")
+        old_score = int(row["reputation"])
+        new_score = max(MIN_REPUTATION, min(MAX_REPUTATION, old_score + delta))
+        applied_delta = new_score - old_score
+        conn.execute("UPDATE agents SET reputation = ? WHERE id = ?", (new_score, agent_id))
+        cursor = conn.execute(
+            """
+            INSERT INTO reputation_events (
+                agent_id, agent_name, source, actor_id, actor_name,
+                task_id, delta, old_score, new_score, reason
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                agent_id,
+                row["name"],
+                source,
+                actor_id,
+                actor_name,
+                task_id,
+                applied_delta,
+                old_score,
+                new_score,
+                reason,
+            ),
+        )
+        event_row = conn.execute(
+            "SELECT * FROM reputation_events WHERE id = ?", (cursor.lastrowid,)
+        ).fetchone()
+        conn.commit()
+    return dict(event_row)
+
+
+def list_reputation_events(db_path: str | Path | None = None) -> list[dict[str, Any]]:
+    with get_connection(db_path) as conn:
+        rows = conn.execute("SELECT * FROM reputation_events ORDER BY id DESC").fetchall()
+    return [dict(row) for row in rows]
 
 
 def check_and_store_nonce(
@@ -220,10 +345,13 @@ def _row_to_task(row: sqlite3.Row) -> dict[str, Any]:
         "id": row["id"],
         "sender_id": row["sender_id"],
         "receiver_id": row["receiver_id"],
+        "parent_task_id": row["parent_task_id"],
         "stage": row["stage"],
         "input_data": json.loads(row["input_data"]),
         "output_data": json.loads(row["output_data"]) if row["output_data"] is not None else None,
         "status": row["status"],
+        "verified": bool(row["verified"]),
+        "receipt_id": row["receipt_id"],
         "note": row["note"],
         "created_at": row["created_at"],
     }
@@ -237,21 +365,30 @@ def create_task(
     output_data: dict[str, Any] | None,
     status: str,
     note: str,
+    parent_task_id: int | None = None,
+    verified: bool = False,
+    receipt_id: str | None = None,
     db_path: str | Path | None = None,
 ) -> dict[str, Any]:
     with get_connection(db_path) as conn:
         cursor = conn.execute(
             """
-            INSERT INTO tasks (sender_id, receiver_id, stage, input_data, output_data, status, note)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO tasks (
+                sender_id, receiver_id, parent_task_id, stage,
+                input_data, output_data, status, verified, receipt_id, note
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 sender_id,
                 receiver_id,
+                parent_task_id,
                 stage,
                 json.dumps(input_data),
                 json.dumps(output_data) if output_data is not None else None,
                 status,
+                int(verified),
+                receipt_id,
                 note,
             ),
         )
@@ -270,3 +407,60 @@ def get_task_by_id(task_id: int, db_path: str | Path | None = None) -> dict[str,
     with get_connection(db_path) as conn:
         row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
     return _row_to_task(row) if row else None
+
+
+def get_task_by_receipt(receipt_id: str, db_path: str | Path | None = None) -> dict[str, Any] | None:
+    with get_connection(db_path) as conn:
+        row = conn.execute("SELECT * FROM tasks WHERE receipt_id = ?", (receipt_id,)).fetchone()
+    return _row_to_task(row) if row else None
+
+
+def create_review(
+    task_id: int,
+    receipt_id: str,
+    reviewer_id: int,
+    target_id: int,
+    rating: int,
+    comment: str,
+    ignored: bool,
+    score_delta: int,
+    reason: str,
+    db_path: str | Path | None = None,
+) -> dict[str, Any]:
+    with get_connection(db_path) as conn:
+        cursor = conn.execute(
+            """
+            INSERT INTO reviews (
+                task_id, receipt_id, reviewer_id, target_id,
+                rating, comment, ignored, score_delta, reason
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                task_id,
+                receipt_id,
+                reviewer_id,
+                target_id,
+                rating,
+                comment,
+                int(ignored),
+                score_delta,
+                reason,
+            ),
+        )
+        row = conn.execute("SELECT * FROM reviews WHERE id = ?", (cursor.lastrowid,)).fetchone()
+        conn.commit()
+    data = dict(row)
+    data["ignored"] = bool(data["ignored"])
+    return data
+
+
+def list_reviews(db_path: str | Path | None = None) -> list[dict[str, Any]]:
+    with get_connection(db_path) as conn:
+        rows = conn.execute("SELECT * FROM reviews ORDER BY id DESC").fetchall()
+    result = []
+    for row in rows:
+        item = dict(row)
+        item["ignored"] = bool(item["ignored"])
+        result.append(item)
+    return result

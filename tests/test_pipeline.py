@@ -121,7 +121,7 @@ def test_discover_picks_highest_reputation_matching_skill_and_permission(seeded_
             "public_key": pub_strong,
         },
     ).json()
-    db.adjust_reputation(strong_analyst["id"], 25, db_path=test_db)  # 50 -> 75
+    db.adjust_reputation(strong_analyst["id"], 55, db_path=test_db)  # 20 -> 75
 
     _, pub_noperm = generate_keypair()
     no_perm_analyst = client.post(
@@ -134,7 +134,7 @@ def test_discover_picks_highest_reputation_matching_skill_and_permission(seeded_
             "public_key": pub_noperm,
         },
     ).json()
-    db.adjust_reputation(no_perm_analyst["id"], 45, db_path=test_db)  # 50 -> 95 (still excluded!)
+    db.adjust_reputation(no_perm_analyst["id"], 75, db_path=test_db)  # 20 -> 95 (still excluded!)
 
     resp = _signed_post(
         client,
@@ -180,15 +180,26 @@ def test_end_to_end_three_agent_signed_pipeline(seeded_env):
 
     result = run_pipeline(client, csv_text, keys_dir=keys_dir)
 
-    assert result["clean_task"]["status"] == "completed"
+    assert result["clean_task"]["status"] == "verified"
+    assert result["clean_task"]["verified"] is True
+    assert result["clean_task"]["receipt_id"] is not None
     assert result["clean_task"]["output_data"]["summary"]["kept_rows"] == 6
     assert result["analyst_discovery"]["selected"]["name"] == "Analyst"
-    assert result["analyze_task"]["status"] == "completed"
+    assert result["analyze_task"]["status"] == "verified"
+    assert result["analyze_task"]["verified"] is True
     assert result["analyze_task"]["output_data"]["total_spend"] == 1450.49
     assert result["reporter_discovery"]["selected"]["name"] == "Reporter"
-    assert result["report_task"]["status"] == "completed"
+    assert result["report_task"]["status"] == "verified"
+    assert result["report_task"]["verified"] is True
     assert result["report_task"]["output_data"]["generator"] == "fallback"
     assert "$1450.49" in result["report_task"]["output_data"]["report_text"]
+
+    # Check reputation after verified pipeline:
+    # Cleaner self-task is ignored (+0 -> 50); Analyst gets +5 (-> 55); Reporter gets +5 (-> 55).
+    updated = {a["name"]: a["reputation"] for a in client.get("/agents").json()}
+    assert updated["Cleaner"] == 50
+    assert updated["Analyst"] == 55
+    assert updated["Reporter"] == 55
 
     # Confirm all 3 tasks are saved in SQLite and visible in /tasks.
     saved_tasks = client.get("/tasks").json()

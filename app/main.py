@@ -1,6 +1,7 @@
-"""FastAPI server for AgentNet — Steps 1–3: Profiles, Auth, Discovery & Tasks."""
+"""FastAPI server for AgentNet — Steps 1–4: Profiles, Auth, Discovery, Tasks & Reputation."""
 
 import sqlite3
+import uuid
 from contextlib import asynccontextmanager
 from typing import Any, Literal
 
@@ -9,6 +10,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from app import db
 from app.auth import verify_agent_request
+from app.checker import verify_stage_output
 from app.crypto import validate_public_key
 from app.workers import STAGE_REQUIREMENTS, run_stage
 
@@ -27,6 +29,75 @@ def _clean_tags(values: list[str], field_name: str, require_non_empty: bool = Fa
     if require_non_empty and not cleaned:
         raise ValueError(f"{field_name} must contain at least one item")
     return cleaned
+
+
+def _compute_gain(actor: dict[str, Any], target: dict[str, Any], base_gain: int = db.PASS_GAIN) -> tuple[int, str]:
+    """Compute allowed reputation gain and explain why.
+
+    Anti-cheat rules:
+    - Same-owner gains are ignored (delta = 0).
+    - Requester must already be trusted (reputation >= TRUSTED_THRESHOLD).
+    - Repeated gains from the same actor -> target shrink: base // (2 ** prior_gains).
+    """
+    if actor["owner"] == target["owner"]:
+        return 0, f"Same-owner gain ignored ({actor['owner']} -> {target['owner']})."
+    if actor["reputation"] < db.TRUSTED_THRESHOLD:
+        return (
+            0,
+            f"Requester {actor['name']} is not yet trusted "
+            f"(reputation {actor['reputation']} < {db.TRUSTED_THRESHOLD}); gain is +0.",
+        )
+    prior_gains = db.count_positive_gains_for_pair(actor["id"], target["id"])
+    delta = base_gain // (2 ** prior_gains)
+    if prior_gains == 0:
+        return delta, f"Trusted requester {actor['name']} ({actor['reputation']}) -> first verified gain (+{delta})."
+    return (
+        delta,
+        f"Trusted requester {actor['name']} ({actor['reputation']}) -> repeated pair #{prior_gains + 1}, "
+        f"gain shrunk to +{delta}.",
+    )
+
+
+def _find_original_csv(stage: str, payload: dict[str, Any], parent_task_id: int | None) -> str:
+    """Walk parent_task_id back to the root 'clean' task to fetch the true original CSV."""
+    if stage == "clean":
+        csv_text = payload.get("csv_text", "")
+        if not csv_text or not str(csv_text).strip():
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="csv_text cannot be empty.")
+        return str(csv_text)
+
+    if parent_task_id is None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Stage '{stage}' requires parent_task_id so the checker can verify against the original CSV.",
+        )
+
+    current_id: int | None = parent_task_id
+    visited: set[int] = set()
+    while current_id is not None:
+        if current_id in visited:
+            break
+        visited.add(current_id)
+        task = db.get_task_by_id(current_id)
+        if task is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Parent task {current_id} not found.",
+            )
+        if task["stage"] == "clean":
+            csv_text = task["input_data"].get("csv_text", "")
+            if not csv_text:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Root clean task is missing original csv_text.",
+                )
+            return str(csv_text)
+        current_id = task["parent_task_id"]
+
+    raise HTTPException(
+        status_code=status.HTTP_400_BAD_REQUEST,
+        detail="Could not trace parent_task_id back to a root 'clean' task with the original CSV.",
+    )
 
 
 class AgentCreate(BaseModel):
@@ -79,6 +150,21 @@ class AuditLogOut(BaseModel):
     created_at: str
 
 
+class ReputationEventOut(BaseModel):
+    id: int
+    agent_id: int
+    agent_name: str
+    source: str
+    actor_id: int | None
+    actor_name: str | None
+    task_id: int | None
+    delta: int
+    old_score: int
+    new_score: int
+    reason: str
+    created_at: str
+
+
 class PingPayload(BaseModel):
     message: str = "ping"
 
@@ -100,17 +186,44 @@ class TaskCreate(BaseModel):
     receiver_id: int
     stage: Literal["clean", "analyze", "report"]
     payload: dict[str, Any]
+    parent_task_id: int | None = None
+    # Optional: lets an agent submit its own output (good or bad) for independent checking.
+    # Allowed only when sender_id == receiver_id so one agent cannot frame another.
+    submitted_output: dict[str, Any] | None = None
 
 
 class TaskOut(BaseModel):
     id: int
     sender_id: int
     receiver_id: int
+    parent_task_id: int | None
     stage: str
     input_data: dict[str, Any]
     output_data: dict[str, Any] | None
     status: str
+    verified: bool
+    receipt_id: str | None
     note: str
+    created_at: str
+
+
+class ReviewCreate(BaseModel):
+    receipt_id: str = Field(..., min_length=1)
+    rating: int = Field(..., ge=1, le=5)
+    comment: str = Field(default="", max_length=300)
+
+
+class ReviewOut(BaseModel):
+    id: int
+    task_id: int
+    receipt_id: str
+    reviewer_id: int
+    target_id: int
+    rating: int
+    comment: str
+    ignored: bool
+    score_delta: int
+    reason: str
     created_at: str
 
 
@@ -120,7 +233,7 @@ async def lifespan(_: FastAPI):
     yield
 
 
-app = FastAPI(title="AgentNet", version="0.3.0", lifespan=lifespan)
+app = FastAPI(title="AgentNet", version="0.4.0", lifespan=lifespan)
 
 
 @app.get("/health")
@@ -145,6 +258,7 @@ def register_agent(payload: AgentCreate) -> dict:
             skills=payload.skills,
             permissions=payload.permissions,
             public_key=normalized_key,
+            reputation=db.DEFAULT_REPUTATION,
         )
     except sqlite3.IntegrityError as exc:
         raise HTTPException(
@@ -234,7 +348,7 @@ def submit_task(
     payload: TaskCreate,
     sender: dict = Depends(verify_agent_request),
 ) -> dict:
-    """Submit a signed task to a receiver that holds the required skill and permission."""
+    """Submit a signed task, independently verify against the original CSV, and update reputation."""
     receiver = db.get_agent_by_id(payload.receiver_id)
     if receiver is None:
         db.record_audit(
@@ -245,6 +359,11 @@ def submit_task(
         )
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Receiver agent not found.")
 
+    if payload.submitted_output is not None and sender["id"] != receiver["id"]:
+        reason = "submitted_output is allowed only when an agent submits its own work (sender_id == receiver_id)."
+        db.record_audit(actor=sender["name"], action="POST /tasks", outcome="rejected", reason=reason)
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=reason)
+
     req_skill, req_perm = STAGE_REQUIREMENTS[payload.stage]
     if req_skill not in receiver["skills"] or req_perm not in receiver["permissions"]:
         reason = (
@@ -254,42 +373,164 @@ def submit_task(
         db.record_audit(actor=sender["name"], action="POST /tasks", outcome="rejected", reason=reason)
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=reason)
 
-    try:
-        output_data, note = run_stage(payload.stage, payload.payload)
-    except ValueError as exc:
-        task = db.create_task(
-            sender_id=sender["id"],
-            receiver_id=receiver["id"],
-            stage=payload.stage,
-            input_data=payload.payload,
-            output_data=None,
-            status="failed",
-            note=str(exc),
+    original_csv = _find_original_csv(payload.stage, payload.payload, payload.parent_task_id)
+
+    if payload.submitted_output is not None:
+        output_data = payload.submitted_output
+        worker_note = "Agent submitted its own output for verification."
+    else:
+        try:
+            output_data, worker_note = run_stage(payload.stage, payload.payload)
+        except ValueError as exc:
+            task = db.create_task(
+                sender_id=sender["id"],
+                receiver_id=receiver["id"],
+                parent_task_id=payload.parent_task_id,
+                stage=payload.stage,
+                input_data=payload.payload,
+                output_data=None,
+                status="failed",
+                verified=False,
+                receipt_id=None,
+                note=str(exc),
+            )
+            db.record_audit(
+                actor=sender["name"],
+                action="POST /tasks",
+                outcome="rejected",
+                reason=f"Task {task['id']} ({payload.stage}) failed: {exc}",
+            )
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+    verified, check_reason = verify_stage_output(payload.stage, original_csv, output_data)
+    receipt_id = uuid.uuid4().hex if verified else None
+    task_status = "verified" if verified else "failed_verification"
+    note = f"{worker_note} Checker: {check_reason}"
+
+    task = db.create_task(
+        sender_id=sender["id"],
+        receiver_id=receiver["id"],
+        parent_task_id=payload.parent_task_id,
+        stage=payload.stage,
+        input_data=payload.payload,
+        output_data=output_data,
+        status=task_status,
+        verified=verified,
+        receipt_id=receipt_id,
+        note=note,
+    )
+
+    if verified:
+        delta, gain_reason = _compute_gain(sender, receiver, base_gain=db.PASS_GAIN)
+        event = db.apply_reputation_event(
+            agent_id=receiver["id"],
+            delta=delta,
+            source="verification",
+            actor_id=sender["id"],
+            actor_name=sender["name"],
+            task_id=task["id"],
+            reason=f"Task {task['id']} ({payload.stage}) passed verification. {gain_reason}",
+        )
+        db.record_audit(
+            actor=sender["name"],
+            action="POST /tasks",
+            outcome="accepted",
+            reason=(
+                f"Task {task['id']} ({payload.stage}) {sender['name']} -> {receiver['name']} VERIFIED "
+                f"(receipt={receipt_id[:10]}..., rep {event['old_score']}->{event['new_score']})."
+            ),
+        )
+    else:
+        event = db.apply_reputation_event(
+            agent_id=receiver["id"],
+            delta=-db.FAIL_PENALTY,
+            source="verification",
+            actor_id=sender["id"],
+            actor_name=sender["name"],
+            task_id=task["id"],
+            reason=f"Task {task['id']} ({payload.stage}) FAILED verification (-{db.FAIL_PENALTY}): {check_reason}",
         )
         db.record_audit(
             actor=sender["name"],
             action="POST /tasks",
             outcome="rejected",
-            reason=f"Task {task['id']} ({payload.stage}) failed: {exc}",
+            reason=(
+                f"Task {task['id']} ({payload.stage}) {receiver['name']} FAILED verification "
+                f"(rep {event['old_score']}->{event['new_score']}): {check_reason}"
+            ),
         )
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
-    task = db.create_task(
-        sender_id=sender["id"],
-        receiver_id=receiver["id"],
-        stage=payload.stage,
-        input_data=payload.payload,
-        output_data=output_data,
-        status="completed",
-        note=note,
+    return task
+
+
+@app.post("/reviews", response_model=ReviewOut, status_code=status.HTTP_201_CREATED)
+def submit_review(
+    payload: ReviewCreate,
+    reviewer: dict = Depends(verify_agent_request),
+) -> dict:
+    """Submit one review per verified task receipt. Same-owner and untrusted gains are blocked."""
+    task = db.get_task_by_receipt(payload.receipt_id.strip())
+    if task is None or not task["verified"]:
+        reason = "Invalid or unverified task receipt_id."
+        db.record_audit(actor=reviewer["name"], action="POST /reviews", outcome="rejected", reason=reason)
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=reason)
+
+    if reviewer["id"] != task["sender_id"]:
+        reason = "Only the requester (sender) of the verified task may submit its review."
+        db.record_audit(actor=reviewer["name"], action="POST /reviews", outcome="rejected", reason=reason)
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=reason)
+
+    target = db.get_agent_by_id(task["receiver_id"])
+    if target is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Reviewed agent not found.")
+
+    ignored = False
+    score_delta = 0
+    if reviewer["owner"] == target["owner"]:
+        ignored = True
+        reason = f"Same-owner review ignored ({reviewer['owner']} == {target['owner']})."
+    elif payload.rating >= 4:
+        score_delta, gain_reason = _compute_gain(reviewer, target, base_gain=db.PASS_GAIN)
+        reason = f"Positive review ({payload.rating}/5) for verified task {task['id']}. {gain_reason}"
+    elif payload.rating <= 2:
+        score_delta = -db.FAIL_PENALTY
+        reason = f"Negative review ({payload.rating}/5) for task {task['id']} (-{db.FAIL_PENALTY})."
+    else:
+        reason = f"Neutral review ({payload.rating}/5) recorded with no reputation change."
+
+    try:
+        review = db.create_review(
+            task_id=task["id"],
+            receipt_id=task["receipt_id"],
+            reviewer_id=reviewer["id"],
+            target_id=target["id"],
+            rating=payload.rating,
+            comment=payload.comment.strip(),
+            ignored=ignored,
+            score_delta=score_delta,
+            reason=reason,
+        )
+    except sqlite3.IntegrityError as exc:
+        dup_reason = f"Task {task['id']} already has a review (one review per task)."
+        db.record_audit(actor=reviewer["name"], action="POST /reviews", outcome="rejected", reason=dup_reason)
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=dup_reason) from exc
+
+    db.apply_reputation_event(
+        agent_id=target["id"],
+        delta=score_delta,
+        source="review",
+        actor_id=reviewer["id"],
+        actor_name=reviewer["name"],
+        task_id=task["id"],
+        reason=reason,
     )
     db.record_audit(
-        actor=sender["name"],
-        action="POST /tasks",
+        actor=reviewer["name"],
+        action="POST /reviews",
         outcome="accepted",
-        reason=f"Task {task['id']} ({payload.stage}) from {sender['name']} -> {receiver['name']}: {note}",
+        reason=f"Review {review['id']} for {target['name']} (ignored={ignored}, delta={score_delta:+d}). {reason}",
     )
-    return task
+    return review
 
 
 @app.get("/tasks", response_model=list[TaskOut])
@@ -304,6 +545,18 @@ def get_task(task_id: int) -> dict:
     if task is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Task not found.")
     return task
+
+
+@app.get("/reviews", response_model=list[ReviewOut])
+def list_reviews() -> list[dict]:
+    """Human view of all submitted reviews (including ignored same-owner ones)."""
+    return db.list_reviews()
+
+
+@app.get("/reputation-events", response_model=list[ReputationEventOut])
+def list_reputation_events() -> list[dict]:
+    """Human view showing the reason for every reputation score change."""
+    return db.list_reputation_events()
 
 
 @app.get("/audit", response_model=list[AuditLogOut])
