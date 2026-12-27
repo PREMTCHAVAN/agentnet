@@ -153,7 +153,16 @@ def test_schema_has_no_private_key_column(client):
     _, test_db = client
     with sqlite3.connect(test_db) as conn:
         columns = [row[1] for row in conn.execute("PRAGMA table_info(agents)").fetchall()]
-    assert set(columns) == {"id", "name", "owner", "skills", "permissions", "public_key", "created_at"}
+    assert set(columns) == {
+        "id",
+        "name",
+        "owner",
+        "skills",
+        "permissions",
+        "public_key",
+        "reputation",
+        "created_at",
+    }
     assert not any("private" in col or "secret" in col for col in columns)
 
 

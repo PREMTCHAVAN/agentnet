@@ -1,12 +1,13 @@
-"""FastAPI server for AgentNet — Step 1: Agent Registration."""
+"""FastAPI server for AgentNet — Steps 1 & 2: Profiles + Signed Requests."""
 
 import sqlite3
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, HTTPException, status
+from fastapi import Depends, FastAPI, HTTPException, status
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from app import db
+from app.auth import verify_agent_request
 from app.crypto import validate_public_key
 
 
@@ -62,7 +63,22 @@ class AgentOut(BaseModel):
     skills: list[str]
     permissions: list[str]
     public_key: str
+    reputation: int
     created_at: str
+
+
+class AuditLogOut(BaseModel):
+    id: int
+    actor: str | None
+    actual_signer: str | None
+    action: str
+    outcome: str
+    reason: str
+    created_at: str
+
+
+class PingPayload(BaseModel):
+    message: str = "ping"
 
 
 @asynccontextmanager
@@ -71,7 +87,7 @@ async def lifespan(_: FastAPI):
     yield
 
 
-app = FastAPI(title="AgentNet", version="0.1.0", lifespan=lifespan)
+app = FastAPI(title="AgentNet", version="0.2.0", lifespan=lifespan)
 
 
 @app.get("/health")
@@ -115,3 +131,26 @@ def get_agent(agent_id: int) -> dict:
     if agent is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Agent not found.")
     return agent
+
+
+@app.post("/agent/ping")
+def agent_ping(payload: PingPayload, agent: dict = Depends(verify_agent_request)) -> dict:
+    """Example signed agent endpoint used to verify identity and log activity."""
+    db.record_audit(
+        actor=agent["name"],
+        action="POST /agent/ping",
+        outcome="accepted",
+        reason=f"Verified signature for message: {payload.message}",
+    )
+    return {
+        "status": "ok",
+        "agent": agent["name"],
+        "reputation": agent["reputation"],
+        "echo": payload.message,
+    }
+
+
+@app.get("/audit", response_model=list[AuditLogOut])
+def get_audit_log() -> list[dict]:
+    """Human view of accepted, rejected, and impersonation events."""
+    return db.list_audit_logs()

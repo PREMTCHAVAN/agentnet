@@ -1,4 +1,4 @@
-"""SQLite database setup and agent storage helpers for AgentNet.
+"""SQLite database setup and storage helpers for AgentNet.
 
 The server stores only public agent profiles and Ed25519 public keys.
 Private keys are never stored in this database.
@@ -11,6 +11,9 @@ from pathlib import Path
 from typing import Any
 
 DEFAULT_DB_PATH = Path(__file__).resolve().parent.parent / "agentnet.db"
+DEFAULT_REPUTATION = 50
+MIN_REPUTATION = 0
+MAX_REPUTATION = 100
 
 
 def get_db_path(db_path: str | Path | None = None) -> Path:
@@ -28,7 +31,7 @@ def get_connection(db_path: str | Path | None = None) -> sqlite3.Connection:
 
 
 def init_db(db_path: str | Path | None = None) -> None:
-    """Create database tables if they do not exist yet."""
+    """Create tables if needed and safely add new columns to older DB files."""
     with get_connection(db_path) as conn:
         conn.execute(
             """
@@ -39,6 +42,39 @@ def init_db(db_path: str | Path | None = None) -> None:
                 skills TEXT NOT NULL,
                 permissions TEXT NOT NULL,
                 public_key TEXT NOT NULL UNIQUE,
+                reputation INTEGER NOT NULL DEFAULT 50,
+                created_at TEXT NOT NULL DEFAULT (datetime('now'))
+            )
+            """
+        )
+
+        # Lightweight upgrade path for agentnet.db created in Step 1.
+        columns = {row["name"] for row in conn.execute("PRAGMA table_info(agents)").fetchall()}
+        if "reputation" not in columns:
+            conn.execute(
+                f"ALTER TABLE agents ADD COLUMN reputation INTEGER NOT NULL DEFAULT {DEFAULT_REPUTATION}"
+            )
+
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS used_nonces (
+                agent_id INTEGER NOT NULL,
+                nonce TEXT NOT NULL,
+                used_at INTEGER NOT NULL,
+                PRIMARY KEY (agent_id, nonce)
+            )
+            """
+        )
+
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS audit_log (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                actor TEXT,
+                actual_signer TEXT,
+                action TEXT NOT NULL,
+                outcome TEXT NOT NULL,
+                reason TEXT NOT NULL,
                 created_at TEXT NOT NULL DEFAULT (datetime('now'))
             )
             """
@@ -54,6 +90,7 @@ def _row_to_agent(row: sqlite3.Row) -> dict[str, Any]:
         "skills": json.loads(row["skills"]),
         "permissions": json.loads(row["permissions"]),
         "public_key": row["public_key"],
+        "reputation": row["reputation"],
         "created_at": row["created_at"],
     }
 
@@ -97,3 +134,66 @@ def get_agent_by_name(name: str, db_path: str | Path | None = None) -> dict[str,
     with get_connection(db_path) as conn:
         row = conn.execute("SELECT * FROM agents WHERE name = ?", (name,)).fetchone()
     return _row_to_agent(row) if row else None
+
+
+def adjust_reputation(
+    agent_id: int,
+    delta: int,
+    db_path: str | Path | None = None,
+) -> int:
+    """Change an agent's reputation, clamped to [0, 100], and return the new score."""
+    with get_connection(db_path) as conn:
+        row = conn.execute("SELECT reputation FROM agents WHERE id = ?", (agent_id,)).fetchone()
+        if row is None:
+            raise ValueError(f"Agent {agent_id} not found")
+        new_score = max(MIN_REPUTATION, min(MAX_REPUTATION, row["reputation"] + delta))
+        conn.execute("UPDATE agents SET reputation = ? WHERE id = ?", (new_score, agent_id))
+        conn.commit()
+    return new_score
+
+
+def check_and_store_nonce(
+    agent_id: int,
+    nonce: str,
+    used_at: int,
+    db_path: str | Path | None = None,
+) -> bool:
+    """Store (agent_id, nonce). Return False if that nonce was already used."""
+    try:
+        with get_connection(db_path) as conn:
+            conn.execute(
+                "INSERT INTO used_nonces (agent_id, nonce, used_at) VALUES (?, ?, ?)",
+                (agent_id, nonce, used_at),
+            )
+            conn.commit()
+        return True
+    except sqlite3.IntegrityError:
+        return False
+
+
+def record_audit(
+    action: str,
+    outcome: str,
+    reason: str,
+    actor: str | None = None,
+    actual_signer: str | None = None,
+    db_path: str | Path | None = None,
+) -> dict[str, Any]:
+    """Append an event to audit_log so humans can inspect what happened and why."""
+    with get_connection(db_path) as conn:
+        cursor = conn.execute(
+            """
+            INSERT INTO audit_log (actor, actual_signer, action, outcome, reason)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (actor, actual_signer, action, outcome, reason),
+        )
+        row = conn.execute("SELECT * FROM audit_log WHERE id = ?", (cursor.lastrowid,)).fetchone()
+        conn.commit()
+    return dict(row)
+
+
+def list_audit_logs(db_path: str | Path | None = None) -> list[dict[str, Any]]:
+    with get_connection(db_path) as conn:
+        rows = conn.execute("SELECT * FROM audit_log ORDER BY id DESC").fetchall()
+    return [dict(row) for row in rows]
