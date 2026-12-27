@@ -1,0 +1,422 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AgentNet — Human Control Dashboard</title>
+  <style>
+    :root {
+      --bg: #0f172a;
+      --card: #1e293b;
+      --border: #334155;
+      --text: #e2e8f0;
+      --muted: #94a3b8;
+      --ok: #22c55e;
+      --warn: #f59e0b;
+      --bad: #ef4444;
+      --accent: #38bdf8;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.45;
+    }
+    .container { max-width: 1180px; margin: 0 auto; padding: 20px; }
+    header {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+      padding-bottom: 16px;
+      border-bottom: 1px solid var(--border);
+    }
+    h1 { margin: 0; font-size: 1.5rem; letter-spacing: -0.02em; }
+    h2 { margin: 0 0 12px; font-size: 1.05rem; color: var(--accent); }
+    .subtitle { color: var(--muted); font-size: 0.88rem; }
+    .controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+    input[type="password"] {
+      background: #0b1220;
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 7px 10px;
+      font-size: 0.88rem;
+      width: 190px;
+    }
+    button {
+      border: none;
+      border-radius: 6px;
+      padding: 7px 12px;
+      font-weight: 600;
+      font-size: 0.85rem;
+      cursor: pointer;
+    }
+    button:hover { opacity: 0.9; }
+    .btn-stop { background: var(--bad); color: #fff; }
+    .btn-resume { background: var(--ok); color: #052e16; }
+    .btn-neutral { background: #334155; color: var(--text); }
+    .banner {
+      margin-top: 14px;
+      padding: 10px 14px;
+      border-radius: 8px;
+      font-weight: 600;
+      font-size: 0.92rem;
+    }
+    .banner-ok { background: rgba(34,197,94,0.14); border: 1px solid var(--ok); color: #86efac; }
+    .banner-stop { background: rgba(239,68,68,0.18); border: 1px solid var(--bad); color: #fca5a5; }
+    .msg { margin-top: 10px; font-size: 0.88rem; color: var(--warn); min-height: 1.2em; }
+    section {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 16px;
+      margin-top: 18px;
+    }
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
+      gap: 12px;
+    }
+    .agent-card {
+      background: #0b1220;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 12px;
+    }
+    .agent-card.stopped { border-color: var(--bad); }
+    .agent-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+    }
+    .badge {
+      display: inline-block;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 0.72rem;
+      font-weight: 700;
+      text-transform: uppercase;
+    }
+    .badge-ok { background: rgba(34,197,94,0.2); color: #86efac; }
+    .badge-bad { background: rgba(239,68,68,0.22); color: #fca5a5; }
+    .badge-warn { background: rgba(245,158,11,0.22); color: #fcd34d; }
+    .chips { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 4px; }
+    .chip {
+      background: #1e293b;
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      padding: 2px 6px;
+      font-size: 0.74rem;
+      color: var(--muted);
+    }
+    .bar-bg {
+      height: 8px;
+      background: #1e293b;
+      border-radius: 999px;
+      overflow: hidden;
+      margin: 6px 0 8px;
+    }
+    .bar-fill { height: 100%; background: var(--accent); }
+    .small { font-size: 0.8rem; color: var(--muted); }
+    .table-wrap { overflow-x: auto; }
+    table { width: 100%; border-collapse: collapse; font-size: 0.84rem; }
+    th, td {
+      text-align: left;
+      padding: 8px 10px;
+      border-bottom: 1px solid var(--border);
+      vertical-align: top;
+    }
+    th { color: var(--muted); font-weight: 600; }
+    .empty { color: var(--muted); font-size: 0.88rem; padding: 8px 0; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <div>
+        <h1>AgentNet Dashboard</h1>
+        <div class="subtitle">Profiles, reputation, verified tasks, activity timeline &amp; human stop controls</div>
+      </div>
+      <div class="controls">
+        <input id="adminToken" type="password" placeholder="Admin token (env)" autocomplete="off" />
+        <button id="stopAllBtn" class="btn-stop" type="button">Stop All</button>
+        <button id="resumeAllBtn" class="btn-resume" type="button">Resume All</button>
+        <button id="refreshBtn" class="btn-neutral" type="button">Refresh</button>
+      </div>
+    </header>
+
+    <div id="statusBanner" class="banner banner-ok">Loading status...</div>
+    <div id="feedback" class="msg"></div>
+
+    <section>
+      <h2>Agents &amp; Reputation</h2>
+      <div id="agentsGrid" class="grid"></div>
+    </section>
+
+    <section>
+      <h2>Tasks</h2>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>ID</th>
+              <th>Stage</th>
+              <th>Route</th>
+              <th>Status</th>
+              <th>Receipt</th>
+              <th>Summary / Note</th>
+            </tr>
+          </thead>
+          <tbody id="tasksBody"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section>
+      <h2>Timeline (What Each Agent Did &amp; Why)</h2>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Time (UTC)</th>
+              <th>Type</th>
+              <th>Actor</th>
+              <th>Action</th>
+              <th>Outcome</th>
+              <th>Why</th>
+            </tr>
+          </thead>
+          <tbody id="timelineBody"></tbody>
+        </table>
+      </div>
+    </section>
+  </div>
+
+  <script>
+    // Escape helper for safety; all rendered agent data also uses textContent.
+    function escapeText(value) {
+      return String(value ?? "");
+    }
+
+    function el(tag, className, text) {
+      const node = document.createElement(tag);
+      if (className) node.className = className;
+      if (text !== undefined && text !== null) node.textContent = escapeText(text);
+      return node;
+    }
+
+    function showFeedback(message, isError) {
+      const box = document.getElementById("feedback");
+      box.textContent = escapeText(message);
+      box.style.color = isError ? "#fca5a5" : "#86efac";
+    }
+
+    function getAdminToken() {
+      return document.getElementById("adminToken").value;
+    }
+
+    async function adminPost(path) {
+      const token = getAdminToken();
+      if (!token) {
+        showFeedback("Enter the admin token (AGENTNET_ADMIN_TOKEN) first.", true);
+        return;
+      }
+      try {
+        const resp = await fetch(path, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-Admin-Token": token,
+          },
+          body: JSON.stringify({ reason: "Triggered from human dashboard." }),
+        });
+        const data = await resp.json().catch(() => ({}));
+        if (!resp.ok) {
+          showFeedback(`Error ${resp.status}: ${data.detail || "Request failed"}`, true);
+          return;
+        }
+        showFeedback(`Success: ${path}`, false);
+        await refreshAll();
+      } catch (err) {
+        showFeedback(`Network error: ${err.message}`, true);
+      }
+    }
+
+    function badgeClass(status) {
+      const s = String(status || "").toLowerCase();
+      if (s.includes("verified") || s === "accepted" || s === "resumed" || s.includes("(+")) return "badge badge-ok";
+      if (s.includes("fail") || s.includes("reject") || s.includes("stop") || s.includes("imperson") || s.includes("(-")) {
+        return "badge badge-bad";
+      }
+      return "badge badge-warn";
+    }
+
+    function renderAgents(agents) {
+      const grid = document.getElementById("agentsGrid");
+      grid.innerHTML = "";
+      if (!agents.length) {
+        grid.appendChild(el("div", "empty", "No agents registered yet."));
+        return;
+      }
+      for (const a of agents) {
+        const card = el("div", a.stopped ? "agent-card stopped" : "agent-card");
+
+        const head = el("div", "agent-head");
+        head.appendChild(el("strong", "", `${a.name} (#${a.id})`));
+        head.appendChild(el("span", a.stopped ? "badge badge-bad" : "badge badge-ok", a.stopped ? "STOPPED" : "Active"));
+        card.appendChild(head);
+
+        card.appendChild(el("div", "small", `Owner: ${a.owner}`));
+        card.appendChild(el("div", "small", `Reputation: ${a.reputation} / 100`));
+
+        const barBg = el("div", "bar-bg");
+        const barFill = el("div", "bar-fill");
+        const clamped = Math.max(0, Math.min(100, Number(a.reputation) || 0));
+        barFill.style.width = `${clamped}%`;
+        barFill.style.background = clamped >= 40 ? "#22c55e" : (clamped >= 20 ? "#f59e0b" : "#ef4444");
+        barBg.appendChild(barFill);
+        card.appendChild(barBg);
+
+        card.appendChild(el("div", "small", "Skills:"));
+        const skillChips = el("div", "chips");
+        for (const s of a.skills || []) skillChips.appendChild(el("span", "chip", s));
+        card.appendChild(skillChips);
+
+        card.appendChild(el("div", "small", "Permissions:"));
+        const permChips = el("div", "chips");
+        for (const p of a.permissions || []) permChips.appendChild(el("span", "chip", p));
+        if (!(a.permissions || []).length) permChips.appendChild(el("span", "chip", "none"));
+        card.appendChild(permChips);
+
+        const actions = el("div", "controls");
+        actions.style.marginTop = "10px";
+        const btn = el(
+          "button",
+          a.stopped ? "btn-resume" : "btn-stop",
+          a.stopped ? `Resume ${a.name}` : `Stop ${a.name}`
+        );
+        btn.type = "button";
+        btn.addEventListener("click", () => {
+          adminPost(a.stopped ? `/admin/agents/${a.id}/resume` : `/admin/agents/${a.id}/stop`);
+        });
+        actions.appendChild(btn);
+        card.appendChild(actions);
+
+        grid.appendChild(card);
+      }
+    }
+
+    function renderTasks(tasks, agentMap) {
+      const body = document.getElementById("tasksBody");
+      body.innerHTML = "";
+      if (!tasks.length) {
+        const tr = document.createElement("tr");
+        const td = el("td", "empty", "No tasks yet.");
+        td.colSpan = 6;
+        tr.appendChild(td);
+        body.appendChild(tr);
+        return;
+      }
+      for (const t of tasks.slice().reverse()) {
+        const tr = document.createElement("tr");
+        tr.appendChild(el("td", "", String(t.id)));
+        tr.appendChild(el("td", "", t.stage));
+        const senderName = agentMap[t.sender_id] || `#${t.sender_id}`;
+        const receiverName = agentMap[t.receiver_id] || `#${t.receiver_id}`;
+        tr.appendChild(el("td", "", `${senderName} -> ${receiverName}`));
+
+        const statusTd = document.createElement("td");
+        statusTd.appendChild(el("span", badgeClass(t.status), t.status));
+        tr.appendChild(statusTd);
+
+        tr.appendChild(el("td", "small", t.receipt_id ? `${t.receipt_id.slice(0, 10)}...` : "none"));
+
+        const noteTd = el("td", "", t.note);
+        if (t.output_data && t.output_data.report_text) {
+          const rep = el("div", "small", `Report: ${t.output_data.report_text}`);
+          rep.style.marginTop = "4px";
+          noteTd.appendChild(rep);
+        }
+        tr.appendChild(noteTd);
+        body.appendChild(tr);
+      }
+    }
+
+    function renderTimeline(items) {
+      const body = document.getElementById("timelineBody");
+      body.innerHTML = "";
+      if (!items.length) {
+        const tr = document.createElement("tr");
+        const td = el("td", "empty", "No activity yet.");
+        td.colSpan = 6;
+        tr.appendChild(td);
+        body.appendChild(tr);
+        return;
+      }
+      for (const item of items) {
+        const tr = document.createElement("tr");
+        tr.appendChild(el("td", "small", item.created_at));
+        tr.appendChild(el("td", "small", item.kind));
+        const actorText = item.actual_signer ? `${item.actor} (signed by ${item.actual_signer})` : item.actor;
+        tr.appendChild(el("td", "", actorText));
+        tr.appendChild(el("td", "small", item.action));
+
+        const outTd = document.createElement("td");
+        outTd.appendChild(el("span", badgeClass(item.outcome), item.outcome));
+        tr.appendChild(outTd);
+
+        tr.appendChild(el("td", "", item.reason));
+        body.appendChild(tr);
+      }
+    }
+
+    async function refreshAll() {
+      try {
+        const [statusResp, agentsResp, tasksResp, timelineResp] = await Promise.all([
+          fetch("/status"),
+          fetch("/agents"),
+          fetch("/tasks"),
+          fetch("/timeline"),
+        ]);
+        const netStatus = await statusResp.json();
+        const agents = await agentsResp.json();
+        const tasks = await tasksResp.json();
+        const timeline = await timelineResp.json();
+
+        const banner = document.getElementById("statusBanner");
+        if (netStatus.global_stopped) {
+          banner.className = "banner banner-stop";
+          banner.textContent = "NETWORK STOPPED — All agent actions are blocked.";
+        } else if ((netStatus.stopped_agents || []).length) {
+          banner.className = "banner banner-stop";
+          banner.textContent = `RUNNING — Stopped agent(s): ${netStatus.stopped_agents.join(", ")}`;
+        } else {
+          banner.className = "banner banner-ok";
+          banner.textContent = `RUNNING — ${netStatus.agent_count} registered agent(s), none stopped.`;
+        }
+
+        const agentMap = {};
+        for (const a of agents) agentMap[a.id] = a.name;
+
+        renderAgents(agents);
+        renderTasks(tasks, agentMap);
+        renderTimeline(timeline);
+      } catch (err) {
+        showFeedback(`Failed to refresh dashboard: ${err.message}`, true);
+      }
+    }
+
+    document.getElementById("stopAllBtn").addEventListener("click", () => adminPost("/admin/stop-all"));
+    document.getElementById("resumeAllBtn").addEventListener("click", () => adminPost("/admin/resume-all"));
+    document.getElementById("refreshBtn").addEventListener("click", refreshAll);
+
+    refreshAll();
+    setInterval(refreshAll, 5000);
+  </script>
+</body>
+</html>

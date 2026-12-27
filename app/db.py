@@ -57,6 +57,7 @@ def init_db(db_path: str | Path | None = None) -> None:
                 permissions TEXT NOT NULL,
                 public_key TEXT NOT NULL UNIQUE,
                 reputation INTEGER NOT NULL DEFAULT 20,
+                stopped INTEGER NOT NULL DEFAULT 0,
                 created_at TEXT NOT NULL DEFAULT (datetime('now'))
             )
             """
@@ -68,6 +69,20 @@ def init_db(db_path: str | Path | None = None) -> None:
             conn.execute(
                 f"ALTER TABLE agents ADD COLUMN reputation INTEGER NOT NULL DEFAULT {DEFAULT_REPUTATION}"
             )
+        if "stopped" not in agent_cols:
+            conn.execute("ALTER TABLE agents ADD COLUMN stopped INTEGER NOT NULL DEFAULT 0")
+
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS system_state (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            "INSERT OR IGNORE INTO system_state (key, value) VALUES ('global_stopped', '0')"
+        )
 
         conn.execute(
             """
@@ -157,7 +172,6 @@ def init_db(db_path: str | Path | None = None) -> None:
             )
             """
         )
-        conn.commit()
 
 
 def _row_to_agent(row: sqlite3.Row) -> dict[str, Any]:
@@ -169,6 +183,7 @@ def _row_to_agent(row: sqlite3.Row) -> dict[str, Any]:
         "permissions": json.loads(row["permissions"]),
         "public_key": row["public_key"],
         "reputation": row["reputation"],
+        "stopped": bool(row["stopped"]),
         "created_at": row["created_at"],
     }
 
@@ -193,7 +208,6 @@ def create_agent(
         )
         agent_id = cursor.lastrowid
         row = conn.execute("SELECT * FROM agents WHERE id = ?", (agent_id,)).fetchone()
-        conn.commit()
     return _row_to_agent(row)
 
 
@@ -215,6 +229,35 @@ def get_agent_by_name(name: str, db_path: str | Path | None = None) -> dict[str,
     return _row_to_agent(row) if row else None
 
 
+def set_agent_stopped(
+    agent_id: int,
+    stopped: bool,
+    db_path: str | Path | None = None,
+) -> dict[str, Any] | None:
+    with get_connection(db_path) as conn:
+        conn.execute("UPDATE agents SET stopped = ? WHERE id = ?", (int(stopped), agent_id))
+        row = conn.execute("SELECT * FROM agents WHERE id = ?", (agent_id,)).fetchone()
+    return _row_to_agent(row) if row else None
+
+
+def is_global_stopped(db_path: str | Path | None = None) -> bool:
+    with get_connection(db_path) as conn:
+        row = conn.execute(
+            "SELECT value FROM system_state WHERE key = 'global_stopped'"
+        ).fetchone()
+    return bool(row and row["value"] == "1")
+
+
+def set_global_stopped(stopped: bool, db_path: str | Path | None = None) -> bool:
+    with get_connection(db_path) as conn:
+        conn.execute(
+            "INSERT INTO system_state (key, value) VALUES ('global_stopped', ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            ("1" if stopped else "0",),
+        )
+    return stopped
+
+
 def adjust_reputation(
     agent_id: int,
     delta: int,
@@ -227,7 +270,6 @@ def adjust_reputation(
             raise ValueError(f"Agent {agent_id} not found")
         new_score = max(MIN_REPUTATION, min(MAX_REPUTATION, row["reputation"] + delta))
         conn.execute("UPDATE agents SET reputation = ? WHERE id = ?", (new_score, agent_id))
-        conn.commit()
     return new_score
 
 
@@ -293,7 +335,6 @@ def apply_reputation_event(
         event_row = conn.execute(
             "SELECT * FROM reputation_events WHERE id = ?", (cursor.lastrowid,)
         ).fetchone()
-        conn.commit()
     return dict(event_row)
 
 
@@ -316,7 +357,6 @@ def check_and_store_nonce(
                 "INSERT INTO used_nonces (agent_id, nonce, used_at) VALUES (?, ?, ?)",
                 (agent_id, nonce, used_at),
             )
-            conn.commit()
         return True
     except sqlite3.IntegrityError:
         return False
@@ -340,7 +380,6 @@ def record_audit(
             (actor, actual_signer, action, outcome, reason),
         )
         row = conn.execute("SELECT * FROM audit_log WHERE id = ?", (cursor.lastrowid,)).fetchone()
-        conn.commit()
     return dict(row)
 
 
@@ -403,7 +442,6 @@ def create_task(
             ),
         )
         row = conn.execute("SELECT * FROM tasks WHERE id = ?", (cursor.lastrowid,)).fetchone()
-        conn.commit()
     return _row_to_task(row)
 
 
@@ -459,7 +497,6 @@ def create_review(
             ),
         )
         row = conn.execute("SELECT * FROM reviews WHERE id = ?", (cursor.lastrowid,)).fetchone()
-        conn.commit()
     data = dict(row)
     data["ignored"] = bool(data["ignored"])
     return data
@@ -474,3 +511,36 @@ def list_reviews(db_path: str | Path | None = None) -> list[dict[str, Any]]:
         item["ignored"] = bool(item["ignored"])
         result.append(item)
     return result
+
+
+def build_timeline(limit: int = 200, db_path: str | Path | None = None) -> list[dict[str, Any]]:
+    """Combine audit log, reputation changes, and tasks into one newest-first timeline."""
+    events: list[dict[str, Any]] = []
+    for item in list_audit_logs(db_path):
+        events.append(
+            {
+                "kind": "audit",
+                "sort_id": item["id"],
+                "created_at": item["created_at"],
+                "actor": item["actor"] or "system",
+                "actual_signer": item["actual_signer"],
+                "action": item["action"],
+                "outcome": item["outcome"],
+                "reason": item["reason"],
+            }
+        )
+    for item in list_reputation_events(db_path):
+        events.append(
+            {
+                "kind": "reputation",
+                "sort_id": item["id"],
+                "created_at": item["created_at"],
+                "actor": item["agent_name"],
+                "actual_signer": item["actor_name"],
+                "action": f"reputation ({item['source']})",
+                "outcome": f"{item['old_score']} -> {item['new_score']} ({item['delta']:+d})",
+                "reason": item["reason"],
+            }
+        )
+    events.sort(key=lambda e: (e["created_at"], e["sort_id"]), reverse=True)
+    return events[:limit]

@@ -1,12 +1,7 @@
-"""FastAPI dependency that verifies signed agent requests.
+"""FastAPI dependencies for signed agent requests and admin stop controls."""
 
-Every agent request must include:
-- X-Agent-Id: registered agent ID claimed by the sender
-- X-Timestamp: Unix timestamp (seconds), within MAX_TIMESTAMP_SKEW_SECONDS
-- X-Nonce: unique string per request (blocks replay attacks)
-- X-Signature: base64 Ed25519 signature over METHOD, PATH, SHA256(BODY), TIMESTAMP, NONCE
-"""
-
+import hmac
+import os
 import time
 
 from fastapi import HTTPException, Request, status
@@ -36,9 +31,60 @@ def _reject(
     raise HTTPException(status_code=status_code, detail=reason)
 
 
-async def verify_agent_request(request: Request) -> dict:
-    """Verify an incoming signed agent request and return the verified agent."""
+def verify_admin_token(request: Request) -> None:
+    """Protect stop/resume endpoints with AGENTNET_ADMIN_TOKEN from the environment."""
     action = f"{request.method.upper()} {request.url.path}"
+    expected = os.environ.get("AGENTNET_ADMIN_TOKEN", "").strip()
+    if not expected:
+        _reject(
+            status.HTTP_503_SERVICE_UNAVAILABLE,
+            action,
+            "Admin control disabled: set AGENTNET_ADMIN_TOKEN in the environment.",
+            actor="admin",
+        )
+    provided = request.headers.get("X-Admin-Token", "")
+    if not provided or not hmac.compare_digest(provided, expected):
+        _reject(
+            status.HTTP_403_FORBIDDEN,
+            action,
+            "Invalid or missing X-Admin-Token.",
+            actor="admin",
+        )
+
+
+def assert_not_stopped(action: str, *agents: dict) -> None:
+    """Block immediately if global stop or any participating agent is stopped."""
+    if db.is_global_stopped():
+        _reject(
+            status.HTTP_423_LOCKED,
+            action,
+            "Network is globally stopped by a human operator.",
+            actor=agents[0]["name"] if agents else None,
+            outcome="stopped",
+        )
+    for agent in agents:
+        fresh = db.get_agent_by_id(agent["id"])
+        if fresh is not None and fresh["stopped"]:
+            _reject(
+                status.HTTP_423_LOCKED,
+                action,
+                f"Agent '{fresh['name']}' is stopped by a human operator and cannot act.",
+                actor=fresh["name"],
+                outcome="stopped",
+            )
+
+
+async def verify_agent_request(request: Request) -> dict:
+    """Verify stop state and Ed25519 signature; return the verified active agent."""
+    action = f"{request.method.upper()} {request.url.path}"
+    if db.is_global_stopped():
+        _reject(
+            status.HTTP_423_LOCKED,
+            action,
+            "Network is globally stopped by a human operator.",
+            outcome="stopped",
+        )
+
     agent_id_raw = request.headers.get("X-Agent-Id")
     timestamp_raw = request.headers.get("X-Timestamp")
     nonce_raw = request.headers.get("X-Nonce")
@@ -63,6 +109,15 @@ async def verify_agent_request(request: Request) -> dict:
     claimed = db.get_agent_by_id(agent_id)
     if claimed is None:
         _reject(status.HTTP_401_UNAUTHORIZED, action, "Unknown agent ID.", actor=str(agent_id))
+
+    if claimed["stopped"]:
+        _reject(
+            status.HTTP_423_LOCKED,
+            action,
+            f"Agent '{claimed['name']}' is stopped by a human operator and cannot act.",
+            actor=claimed["name"],
+            outcome="stopped",
+        )
 
     try:
         ts = int(timestamp_raw)

@@ -82,3 +82,18 @@ Truthful log of how AI was used during AgentNet, including mistakes and changes.
 - **Weaknesses / unfinished:**
   - `attacks/impersonation.py` is **`BLOCKED`** (`Mallory: 20 -> 0`, `Cleaner: 50 -> 50`), though key scanning is `O(N)` and unregistered spoof spam can still add `rejected` audit rows.
   - Still pending: human stop button + single HTML dashboard, and final one-page writeup/submission polish. (We can also decide whether to fix the untrusted negative review griefing and tighten the report checker, or leave them documented.)
+
+## Step 6 — Human Control Dashboard & Hard Stop Controls (2026-12-27)
+- **What AI was used for:** Adding `agents.stopped`, `system_state` (`global_stopped`), and `build_timeline()` in `app/db.py`; adding `verify_admin_token()` (fail-closed `503` if `AGENTNET_ADMIN_TOKEN` unset, constant-time `hmac.compare_digest` check, `403` on wrong/missing token) and `assert_not_stopped()` in `app/auth.py`; adding stop enforcement before discovery/tasks and **mid-task** re-checks inside `POST /tasks` plus admin endpoints (`POST /admin/agents/{id}/stop|resume`, `POST /admin/stop-all|resume-all`), `GET /status`, `GET /timeline`, and `GET /` serving `app/static/index.html`; building the single self-contained HTML dashboard using `document.createElement` + `textContent` for all agent data; and adding 6 tests in `tests/test_dashboard_control.py` (41 total passing).
+- **What AI got wrong / caught before running:**
+  - In `app/static/index.html`, accidentally wrote `document.createElement("td", "", t.note)` instead of `el("td", "", t.note)` — caught during review and fixed immediately before running tests.
+- **What was changed or rejected:**
+  - Kept the admin token strictly in-memory inside the password input (never saved to `localStorage`, cookies, or code).
+  - Re-checked `global_stopped`, `sender["stopped"]`, and `receiver["stopped"]` straight from SQLite *after* `run_stage()` finishes so hitting Stop mid-task aborts with `423 Locked` and awards no receipt or reputation.
+  - Built all dynamic DOM elements with `textContent` instead of raw `innerHTML` templates so untrusted agent names, owners, skills, notes, and reports cannot execute XSS.
+- **Weaknesses / unfinished:**
+  - The dashboard auto-refreshes via 5-second `fetch` polling (simple and reliable; no WebSockets).
+  - The browser dashboard itself was not visually clicked through in a live browser session here (tested via FastAPI `TestClient` + HTML rendering checks).
+  - Stopping an agent mid-task cannot kill an already-running external network call (like an in-flight Gemini request) until it returns — it stops the task from being saved/verified/rewarded immediately afterward.
+  - Still open from Step 5 (documented openly): untrusted negative review griefing in `attacks/fake_reviews.py` and heuristic report check in `attacks/bad_work.py`.
+  - Still pending: final one-page writeup/submission polish (and optional bonus feature if wanted).

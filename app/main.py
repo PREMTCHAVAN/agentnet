@@ -1,18 +1,22 @@
-"""FastAPI server for AgentNet — Steps 1–4: Profiles, Auth, Discovery, Tasks & Reputation."""
+"""FastAPI server for AgentNet — full backend + single HTML dashboard."""
 
 import sqlite3
 import uuid
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Any, Literal
 
 from fastapi import Depends, FastAPI, HTTPException, status
+from fastapi.responses import FileResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from app import db
-from app.auth import verify_agent_request
+from app.auth import assert_not_stopped, verify_admin_token, verify_agent_request
 from app.checker import verify_stage_output
 from app.crypto import validate_public_key
 from app.workers import STAGE_REQUIREMENTS, run_stage
+
+DASHBOARD_PATH = Path(__file__).resolve().parent / "static" / "index.html"
 
 
 def _clean_tags(values: list[str], field_name: str, require_non_empty: bool = False) -> list[str]:
@@ -101,7 +105,6 @@ def _find_original_csv(stage: str, payload: dict[str, Any], parent_task_id: int 
 
 
 class AgentCreate(BaseModel):
-    # extra="forbid" ensures fields like "private_key" are rejected immediately.
     model_config = ConfigDict(extra="forbid")
 
     name: str = Field(..., min_length=1, max_length=60)
@@ -137,6 +140,7 @@ class AgentOut(BaseModel):
     permissions: list[str]
     public_key: str
     reputation: int
+    stopped: bool
     created_at: str
 
 
@@ -187,8 +191,6 @@ class TaskCreate(BaseModel):
     stage: Literal["clean", "analyze", "report"]
     payload: dict[str, Any]
     parent_task_id: int | None = None
-    # Optional: lets an agent submit its own output (good or bad) for independent checking.
-    # Allowed only when sender_id == receiver_id so one agent cannot frame another.
     submitted_output: dict[str, Any] | None = None
 
 
@@ -227,18 +229,38 @@ class ReviewOut(BaseModel):
     created_at: str
 
 
+class StopReason(BaseModel):
+    reason: str = Field(default="Stopped by human operator.", max_length=200)
+
+
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     db.init_db()
     yield
 
 
-app = FastAPI(title="AgentNet", version="0.4.0", lifespan=lifespan)
+app = FastAPI(title="AgentNet", version="0.5.0", lifespan=lifespan)
+
+
+@app.get("/", include_in_schema=False)
+def serve_dashboard() -> FileResponse:
+    return FileResponse(DASHBOARD_PATH, media_type="text/html")
 
 
 @app.get("/health")
 def health() -> dict[str, str]:
     return {"status": "ok"}
+
+
+@app.get("/status")
+def network_status() -> dict[str, Any]:
+    agents = db.list_agents()
+    stopped_agents = [a["name"] for a in agents if a["stopped"]]
+    return {
+        "global_stopped": db.is_global_stopped(),
+        "agent_count": len(agents),
+        "stopped_agents": stopped_agents,
+    }
 
 
 @app.post("/agents", response_model=AgentOut, status_code=status.HTTP_201_CREATED)
@@ -282,7 +304,6 @@ def get_agent(agent_id: int) -> dict:
 
 @app.post("/agent/ping")
 def agent_ping(payload: PingPayload, agent: dict = Depends(verify_agent_request)) -> dict:
-    """Example signed agent endpoint used to verify identity and log activity."""
     db.record_audit(
         actor=agent["name"],
         action="POST /agent/ping",
@@ -302,12 +323,14 @@ def discover_agent(
     payload: DiscoverRequest,
     requester: dict = Depends(verify_agent_request),
 ) -> dict:
-    """Find the best matching partner by skill, permission, and highest reputation."""
+    """Find the best matching active partner by skill, permission, and highest reputation."""
     skill = payload.required_skill.strip()
     permission = payload.required_permission.strip() if payload.required_permission else None
 
     candidates = []
     for candidate in db.list_agents():
+        if candidate["stopped"]:
+            continue
         if payload.exclude_self and candidate["id"] == requester["id"]:
             continue
         if skill not in candidate["skills"]:
@@ -320,20 +343,19 @@ def discover_agent(
 
     if not candidates:
         reason = (
-            f"No eligible agent found for skill='{skill}'"
+            f"No eligible active agent found for skill='{skill}'"
             + (f", permission='{permission}'" if permission else "")
             + f", min_reputation={payload.min_reputation}."
         )
         db.record_audit(actor=requester["name"], action="POST /discover", outcome="rejected", reason=reason)
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=reason)
 
-    # Highest reputation wins; lowest ID breaks ties deterministically.
     candidates.sort(key=lambda a: (-a["reputation"], a["id"]))
     selected = candidates[0]
     reason = (
         f"Selected {selected['name']} for skill='{skill}'"
         + (f", permission='{permission}'" if permission else "")
-        + f"; highest reputation ({selected['reputation']}) among {len(candidates)} match(es)."
+        + f"; highest reputation ({selected['reputation']}) among {len(candidates)} active match(es)."
     )
     db.record_audit(actor=requester["name"], action="POST /discover", outcome="accepted", reason=reason)
     return {
@@ -348,7 +370,7 @@ def submit_task(
     payload: TaskCreate,
     sender: dict = Depends(verify_agent_request),
 ) -> dict:
-    """Submit a signed task, independently verify against the original CSV, and update reputation."""
+    """Submit a signed task, enforce stop checks before & mid-task, verify against original CSV."""
     receiver = db.get_agent_by_id(payload.receiver_id)
     if receiver is None:
         db.record_audit(
@@ -358,6 +380,8 @@ def submit_task(
             reason=f"Receiver agent {payload.receiver_id} not found.",
         )
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Receiver agent not found.")
+
+    assert_not_stopped("POST /tasks", sender, receiver)
 
     if payload.submitted_output is not None and sender["id"] != receiver["id"]:
         reason = "submitted_output is allowed only when an agent submits its own work (sender_id == receiver_id)."
@@ -401,6 +425,31 @@ def submit_task(
                 reason=f"Task {task['id']} ({payload.stage}) failed: {exc}",
             )
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+    # Re-check stop state mid-task before saving completion or awarding reputation.
+    if db.is_global_stopped() or (db.get_agent_by_id(sender["id"]) or {}).get("stopped") or (
+        db.get_agent_by_id(receiver["id"]) or {}
+    ).get("stopped"):
+        abort_reason = "Task aborted mid-task because a human stopped the network or a participating agent."
+        db.create_task(
+            sender_id=sender["id"],
+            receiver_id=receiver["id"],
+            parent_task_id=payload.parent_task_id,
+            stage=payload.stage,
+            input_data=payload.payload,
+            output_data=None,
+            status="stopped_mid_task",
+            verified=False,
+            receipt_id=None,
+            note=abort_reason,
+        )
+        db.record_audit(
+            actor=sender["name"],
+            action="POST /tasks",
+            outcome="stopped",
+            reason=abort_reason,
+        )
+        raise HTTPException(status_code=status.HTTP_423_LOCKED, detail=abort_reason)
 
     verified, check_reason = verify_stage_output(payload.stage, original_csv, output_data)
     receipt_id = uuid.uuid4().hex if verified else None
@@ -533,9 +582,57 @@ def submit_review(
     return review
 
 
+@app.post("/admin/agents/{agent_id}/stop", response_model=AgentOut, dependencies=[Depends(verify_admin_token)])
+def admin_stop_agent(agent_id: int, payload: StopReason | None = None) -> dict:
+    updated = db.set_agent_stopped(agent_id, True)
+    if updated is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Agent not found.")
+    note = payload.reason if payload else "Stopped by human operator."
+    db.record_audit(
+        actor="admin",
+        action=f"POST /admin/agents/{agent_id}/stop",
+        outcome="stopped",
+        reason=f"Stopped {updated['name']}: {note}",
+    )
+    return updated
+
+
+@app.post("/admin/agents/{agent_id}/resume", response_model=AgentOut, dependencies=[Depends(verify_admin_token)])
+def admin_resume_agent(agent_id: int) -> dict:
+    updated = db.set_agent_stopped(agent_id, False)
+    if updated is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Agent not found.")
+    db.record_audit(
+        actor="admin",
+        action=f"POST /admin/agents/{agent_id}/resume",
+        outcome="resumed",
+        reason=f"Resumed {updated['name']}.",
+    )
+    return updated
+
+
+@app.post("/admin/stop-all", dependencies=[Depends(verify_admin_token)])
+def admin_stop_all(payload: StopReason | None = None) -> dict[str, Any]:
+    db.set_global_stopped(True)
+    note = payload.reason if payload else "Global stop activated by human operator."
+    db.record_audit(actor="admin", action="POST /admin/stop-all", outcome="stopped", reason=note)
+    return {"global_stopped": True, "reason": note}
+
+
+@app.post("/admin/resume-all", dependencies=[Depends(verify_admin_token)])
+def admin_resume_all() -> dict[str, Any]:
+    db.set_global_stopped(False)
+    db.record_audit(
+        actor="admin",
+        action="POST /admin/resume-all",
+        outcome="resumed",
+        reason="Global stop cleared by human operator.",
+    )
+    return {"global_stopped": False}
+
+
 @app.get("/tasks", response_model=list[TaskOut])
 def list_tasks() -> list[dict]:
-    """Human view of all tasks handed between agents."""
     return db.list_tasks()
 
 
@@ -549,17 +646,20 @@ def get_task(task_id: int) -> dict:
 
 @app.get("/reviews", response_model=list[ReviewOut])
 def list_reviews() -> list[dict]:
-    """Human view of all submitted reviews (including ignored same-owner ones)."""
     return db.list_reviews()
 
 
 @app.get("/reputation-events", response_model=list[ReputationEventOut])
 def list_reputation_events() -> list[dict]:
-    """Human view showing the reason for every reputation score change."""
     return db.list_reputation_events()
 
 
 @app.get("/audit", response_model=list[AuditLogOut])
 def get_audit_log() -> list[dict]:
-    """Human view of accepted, rejected, and impersonation events."""
     return db.list_audit_logs()
+
+
+@app.get("/timeline")
+def get_timeline(limit: int = 200) -> list[dict]:
+    safe_limit = max(1, min(500, limit))
+    return db.build_timeline(limit=safe_limit)

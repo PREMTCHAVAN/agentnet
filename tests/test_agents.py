@@ -161,6 +161,7 @@ def test_schema_has_no_private_key_column(client):
         "permissions",
         "public_key",
         "reputation",
+        "stopped",
         "created_at",
     }
     assert not any("private" in col or "secret" in col for col in columns)
