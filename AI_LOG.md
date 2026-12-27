@@ -38,3 +38,19 @@ Truthful log of how AI was used during AgentNet, including mistakes and changes.
   - Signature covers `request.url.path` without query string yet (needs updating if signed GET endpoints later use query parameters).
   - No rate limiting on failed auth requests yet, so an unregistered attacker can still add `rejected` rows to `audit_log`.
   - A standalone runnable Attack #1 script for judges is not added yet (currently covered by pytest). Discovery, 3-agent teamwork, fake-review defense, bad-work defense, stop button, and dashboard are still pending.
+
+## Step 3 — Discovery & 3-Agent Expense Pipeline (2026-12-27)
+- **What AI was used for:** Adding `data/sample_expenses.csv`, `app/workers.py` (5 explicit cleaning rules, deterministic expense analysis, optional Gemini report writer via `GEMINI_API_KEY` env var with fallback), `tasks` table in `app/db.py`, signed `POST /discover` and `POST /tasks` plus `GET /tasks` endpoints in `app/main.py`, `pipeline.py`, and 8 new tests in `tests/test_pipeline.py` (26 total passing).
+- **What AI got wrong / friction hit:**
+  - Notice `.title()` turns `"PaperHub"` into `"Paperhub"` and `"CloudHost"` into `"Cloudhost"` — fine and consistent for deduplication, though slightly imperfect casing for camel-case brand names.
+  - Real Gemini API call was not tested live (no API key set in environment); tested via mock and fallback paths only.
+- **What was changed or rejected:**
+  - Used `POST /discover` (JSON body) instead of `GET /discover?...` so required skill, permission, and minimum reputation are all covered by our body-hash signature without changing the Step 2 signature format.
+  - Kept the LLM strictly limited to writing prose from precomputed JSON numbers (never cleaning or calculating math), with a zero-key template fallback using only stdlib `urllib.request`.
+  - Enforced `receiver` skill and permission checks inside `POST /tasks` and derived `sender_id` strictly from the verified signature (never from the request body).
+- **Weaknesses / unfinished:**
+  - Task worker code (`run_stage`) runs server-side inside `POST /tasks` instead of separate autonomous agent worker processes — honest shortcut to keep the hackathon codebase small and easy to run. (Bad-work simulation will need a way for a bad agent to submit faulty output instead of trusting the server's honest worker.)
+  - `pipeline.py` uses `TestClient` in-process rather than talking over HTTP to a live `uvicorn` server.
+  - No automatic reputation change on task completion yet (waiting for the reputation / fake-review / bad-work step).
+  - Cleaner currently starts stage 1 by sending `stage="clean"` to itself; only Analyst and Reporter are selected via `/discover`.
+  - Fake-review defense, bad-work defense, human stop button, HTML dashboard, and standalone runnable attack scripts are still pending.

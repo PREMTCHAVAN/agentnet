@@ -79,6 +79,22 @@ def init_db(db_path: str | Path | None = None) -> None:
             )
             """
         )
+
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS tasks (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                sender_id INTEGER NOT NULL,
+                receiver_id INTEGER NOT NULL,
+                stage TEXT NOT NULL,
+                input_data TEXT NOT NULL,
+                output_data TEXT,
+                status TEXT NOT NULL,
+                note TEXT NOT NULL,
+                created_at TEXT NOT NULL DEFAULT (datetime('now'))
+            )
+            """
+        )
         conn.commit()
 
 
@@ -197,3 +213,60 @@ def list_audit_logs(db_path: str | Path | None = None) -> list[dict[str, Any]]:
     with get_connection(db_path) as conn:
         rows = conn.execute("SELECT * FROM audit_log ORDER BY id DESC").fetchall()
     return [dict(row) for row in rows]
+
+
+def _row_to_task(row: sqlite3.Row) -> dict[str, Any]:
+    return {
+        "id": row["id"],
+        "sender_id": row["sender_id"],
+        "receiver_id": row["receiver_id"],
+        "stage": row["stage"],
+        "input_data": json.loads(row["input_data"]),
+        "output_data": json.loads(row["output_data"]) if row["output_data"] is not None else None,
+        "status": row["status"],
+        "note": row["note"],
+        "created_at": row["created_at"],
+    }
+
+
+def create_task(
+    sender_id: int,
+    receiver_id: int,
+    stage: str,
+    input_data: dict[str, Any],
+    output_data: dict[str, Any] | None,
+    status: str,
+    note: str,
+    db_path: str | Path | None = None,
+) -> dict[str, Any]:
+    with get_connection(db_path) as conn:
+        cursor = conn.execute(
+            """
+            INSERT INTO tasks (sender_id, receiver_id, stage, input_data, output_data, status, note)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                sender_id,
+                receiver_id,
+                stage,
+                json.dumps(input_data),
+                json.dumps(output_data) if output_data is not None else None,
+                status,
+                note,
+            ),
+        )
+        row = conn.execute("SELECT * FROM tasks WHERE id = ?", (cursor.lastrowid,)).fetchone()
+        conn.commit()
+    return _row_to_task(row)
+
+
+def list_tasks(db_path: str | Path | None = None) -> list[dict[str, Any]]:
+    with get_connection(db_path) as conn:
+        rows = conn.execute("SELECT * FROM tasks ORDER BY id ASC").fetchall()
+    return [_row_to_task(row) for row in rows]
+
+
+def get_task_by_id(task_id: int, db_path: str | Path | None = None) -> dict[str, Any] | None:
+    with get_connection(db_path) as conn:
+        row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+    return _row_to_task(row) if row else None

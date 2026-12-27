@@ -1,0 +1,14 @@
+date,vendor,category,amount,notes
+2026-12-01,  Metro Rail , Travel ,"$12.50",Team commute
+2026-12-01,Metro Rail,travel,12.50,Duplicate entry
+2026/12/02,Fresh Mart,FOOD,"$45.00",Team lunch
+2026-12-02,PaperHub, Office Supplies ,"$1,250.00",Printer & paper
+2026-12-03,CloudHost,Software,89.99,Monthly server
+2026-12-03,CloudHost,software,89.99,Duplicate billing line
+not-a-date,Oops Cafe,Food,18.00,Bad date row
+2026-12-04,City Cab,Travel,,Missing amount
+2026-12-04,City Cab,Travel,-15.00,Negative refund typo
+2026-12-05,Snack Corner,,22.75,Missing category
+2026-12-05,,Software,abc,Non-numeric amount
+2026-12-06,  fresh mart ,food,$30.25,Snacks for demo
+,Unknown Shop,Travel,10.00,Missing date
