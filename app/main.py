@@ -17,6 +17,7 @@ from app.crypto import validate_public_key
 from app.workers import STAGE_REQUIREMENTS, run_stage
 
 DASHBOARD_PATH = Path(__file__).resolve().parent / "static" / "index.html"
+OFFICE_PATH = Path(__file__).resolve().parent / "static" / "office.html"
 
 
 def _clean_tags(values: list[str], field_name: str, require_non_empty: bool = False) -> list[str]:
@@ -255,6 +256,11 @@ app = FastAPI(title="AgentNet", version="0.5.0", lifespan=lifespan)
 @app.get("/", include_in_schema=False)
 def serve_dashboard() -> FileResponse:
     return FileResponse(DASHBOARD_PATH, media_type="text/html")
+
+
+@app.get("/office", include_in_schema=False)
+def serve_office() -> FileResponse:
+    return FileResponse(OFFICE_PATH, media_type="text/html")
 
 
 @app.get("/health")

@@ -1,0 +1,917 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AgentNet — 2D Office</title>
+  <style>
+    :root {
+      --bg: #0b1220;
+      --panel: #151f33;
+      --border: #2a3a56;
+      --text: #e2e8f0;
+      --muted: #94a3b8;
+      --ok: #22c55e;
+      --warn: #f59e0b;
+      --bad: #ef4444;
+      --accent: #38bdf8;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.4;
+    }
+    .wrap { max-width: 1260px; margin: 0 auto; padding: 16px; }
+    header {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 10px;
+      margin-bottom: 14px;
+    }
+    h1 { margin: 0; font-size: 1.35rem; letter-spacing: -0.02em; }
+    .sub { font-size: 0.84rem; color: var(--muted); }
+    .toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+    .pill {
+      padding: 4px 10px;
+      border-radius: 999px;
+      font-size: 0.76rem;
+      font-weight: 700;
+      background: rgba(34, 197, 94, 0.16);
+      color: #86efac;
+      border: 1px solid rgba(34, 197, 94, 0.45);
+    }
+    .pill.stopped {
+      background: rgba(239, 68, 68, 0.2);
+      color: #fca5a5;
+      border-color: rgba(239, 68, 68, 0.6);
+    }
+    .pill.info {
+      background: rgba(56, 189, 248, 0.14);
+      color: #7dd3fc;
+      border-color: rgba(56, 189, 248, 0.4);
+    }
+    button, a.btn {
+      border: 1px solid var(--border);
+      background: var(--panel);
+      color: var(--text);
+      border-radius: 8px;
+      padding: 7px 13px;
+      font-size: 0.85rem;
+      font-weight: 600;
+      cursor: pointer;
+      text-decoration: none;
+      display: inline-block;
+    }
+    button.primary {
+      background: var(--accent);
+      color: #082f49;
+      border-color: var(--accent);
+    }
+    button:hover, a.btn:hover { opacity: 0.9; }
+
+    .layout {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) 310px;
+      gap: 14px;
+      align-items: start;
+    }
+    @media (max-width: 960px) {
+      .layout { grid-template-columns: 1fr; }
+    }
+
+    /* 2D Office Floor */
+    .stage-shell {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 12px;
+      overflow-x: auto;
+    }
+    .office {
+      position: relative;
+      width: 100%;
+      min-width: 760px;
+      height: 540px;
+      border-radius: 10px;
+      border: 1px solid #263651;
+      background-color: #111a2c;
+      background-image:
+        linear-gradient(to right, rgba(148, 163, 184, 0.06) 1px, transparent 1px),
+        linear-gradient(to bottom, rgba(148, 163, 184, 0.06) 1px, transparent 1px);
+      background-size: 36px 36px;
+      overflow: hidden;
+    }
+
+    .zone-label {
+      position: absolute;
+      font-size: 0.68rem;
+      font-weight: 800;
+      letter-spacing: 0.09em;
+      text-transform: uppercase;
+      color: var(--muted);
+      pointer-events: none;
+    }
+
+    /* Agent Desk */
+    .desk {
+      position: absolute;
+      width: 118px;
+      height: 62px;
+      border-radius: 8px;
+      background: linear-gradient(180deg, #273751, #1e2a3f);
+      border: 2px solid #3c5174;
+      box-shadow: 0 6px 14px rgba(0, 0, 0, 0.28);
+      transform: translate(-50%, -50%);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      padding: 4px;
+      z-index: 1;
+    }
+    .desk-monitor {
+      width: 44px;
+      height: 12px;
+      border-radius: 3px;
+      background: #0f172a;
+      border: 1px solid #475569;
+      margin-bottom: 4px;
+    }
+    .desk-title {
+      font-size: 0.7rem;
+      font-weight: 700;
+      color: #cbd5e1;
+      max-width: 106px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    /* Special Zones */
+    .checker-zone {
+      position: absolute;
+      width: 162px;
+      height: 116px;
+      right: 26px;
+      top: 40px;
+      border-radius: 12px;
+      background: rgba(14, 165, 233, 0.1);
+      border: 2px dashed rgba(56, 189, 248, 0.55);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 4px;
+      z-index: 1;
+    }
+    .blocked-zone {
+      position: absolute;
+      width: 220px;
+      height: 150px;
+      right: 26px;
+      bottom: 24px;
+      border-radius: 12px;
+      background: repeating-linear-gradient(
+        -45deg,
+        rgba(239, 68, 68, 0.14),
+        rgba(239, 68, 68, 0.14) 10px,
+        rgba(15, 23, 42, 0.45) 10px,
+        rgba(15, 23, 42, 0.45) 20px
+      );
+      border: 2px solid rgba(239, 68, 68, 0.7);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: flex-end;
+      padding-bottom: 10px;
+      z-index: 1;
+    }
+    .blocked-title {
+      font-size: 0.72rem;
+      font-weight: 800;
+      letter-spacing: 0.08em;
+      color: #fca5a5;
+      background: rgba(15, 23, 42, 0.78);
+      padding: 2px 8px;
+      border-radius: 999px;
+      border: 1px solid rgba(239, 68, 68, 0.45);
+    }
+    .checker-title {
+      font-size: 0.74rem;
+      font-weight: 800;
+      letter-spacing: 0.06em;
+      color: #7dd3fc;
+    }
+    .checker-sub {
+      font-size: 0.68rem;
+      color: var(--muted);
+    }
+
+    /* Characters */
+    .character {
+      position: absolute;
+      width: 96px;
+      transform: translate(-50%, -62%);
+      transition: left 0.65s ease, top 0.65s ease, filter 0.3s ease, opacity 0.3s ease;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      cursor: pointer;
+      z-index: 5;
+      user-select: none;
+    }
+    .character:hover .avatar-ring { outline: 2px solid var(--accent); outline-offset: 2px; }
+    .character.selected .avatar-ring { outline: 2px solid #fde047; outline-offset: 3px; }
+    .character.stopped {
+      filter: grayscale(100%);
+      opacity: 0.5;
+    }
+    .character.walking svg {
+      animation: bob 0.28s ease-in-out infinite alternate;
+    }
+    @keyframes bob {
+      from { transform: translateY(0px); }
+      to { transform: translateY(-5px); }
+    }
+    .avatar-ring {
+      border-radius: 50%;
+      width: 56px;
+      height: 56px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .char-name {
+      margin-top: 2px;
+      font-size: 0.74rem;
+      font-weight: 700;
+      color: #f1f5f9;
+      background: rgba(15, 23, 42, 0.88);
+      border: 1px solid #334155;
+      padding: 1px 6px;
+      border-radius: 6px;
+      max-width: 108px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .char-rep {
+      margin-top: 2px;
+      font-size: 0.66rem;
+      font-weight: 700;
+      padding: 0 5px;
+      border-radius: 999px;
+      background: #1e293b;
+      color: #cbd5e1;
+      border: 1px solid #334155;
+    }
+    .stopped-tag {
+      margin-top: 2px;
+      font-size: 0.6rem;
+      font-weight: 800;
+      color: #fca5a5;
+      background: rgba(127, 29, 29, 0.9);
+      padding: 0 5px;
+      border-radius: 4px;
+      letter-spacing: 0.05em;
+    }
+
+    /* Stamp (green tick / red cross / score delta) */
+    .stamp {
+      position: absolute;
+      top: -10px;
+      right: 2px;
+      min-width: 24px;
+      height: 24px;
+      padding: 0 6px;
+      border-radius: 999px;
+      font-size: 0.76rem;
+      font-weight: 800;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      box-shadow: 0 4px 10px rgba(0, 0, 0, 0.4);
+      z-index: 9;
+    }
+    .stamp.ok { background: var(--ok); color: #052e16; }
+    .stamp.bad { background: var(--bad); color: #fff; }
+    .stamp.warn { background: var(--warn); color: #1f1300; }
+
+    /* Speech Bubble */
+    .bubble {
+      position: absolute;
+      max-width: 290px;
+      background: #f8fafc;
+      color: #0f172a;
+      border-radius: 10px;
+      padding: 8px 11px;
+      font-size: 0.76rem;
+      font-weight: 600;
+      line-height: 1.32;
+      box-shadow: 0 10px 24px rgba(0, 0, 0, 0.45);
+      border: 2px solid #cbd5e1;
+      transform: translate(-50%, -100%);
+      pointer-events: none;
+      z-index: 20;
+      word-wrap: break-word;
+    }
+    .bubble.ok { border-color: var(--ok); }
+    .bubble.bad { border-color: var(--bad); }
+    .bubble.warn { border-color: var(--warn); }
+
+    /* Inspector + Live Event Strip */
+    .side {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 14px;
+    }
+    .side h2 {
+      margin: 0 0 8px;
+      font-size: 0.98rem;
+      color: var(--accent);
+    }
+    .muted { color: var(--muted); font-size: 0.82rem; }
+    .chips { display: flex; flex-wrap: wrap; gap: 4px; margin: 4px 0 8px; }
+    .chip {
+      font-size: 0.72rem;
+      padding: 2px 6px;
+      border-radius: 5px;
+      background: #0b1220;
+      border: 1px solid var(--border);
+      color: #cbd5e1;
+    }
+    .bar-bg {
+      height: 8px;
+      border-radius: 999px;
+      background: #0b1220;
+      overflow: hidden;
+      margin: 5px 0 10px;
+    }
+    .bar-fill { height: 100%; background: var(--ok); }
+    .recent-item {
+      padding: 6px 8px;
+      margin-top: 6px;
+      border-radius: 7px;
+      background: #0b1220;
+      border: 1px solid #22314a;
+      font-size: 0.75rem;
+    }
+    .now-bar {
+      margin-top: 10px;
+      padding: 8px 12px;
+      border-radius: 8px;
+      background: #0b1220;
+      border: 1px solid #22314a;
+      font-size: 0.82rem;
+      min-height: 38px;
+    }
+    .empty-overlay {
+      position: absolute;
+      left: 50%;
+      top: 50%;
+      transform: translate(-50%, -50%);
+      color: var(--muted);
+      font-size: 0.88rem;
+      text-align: center;
+      pointer-events: none;
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <div>
+        <h1>AgentNet — 2D Office</h1>
+        <div class="sub">Live replay of real signed agent events from <code>/agents</code> &amp; <code>/timeline</code></div>
+      </div>
+      <div class="toolbar">
+        <span id="livePill" class="pill">Live · 2s</span>
+        <span id="queuePill" class="pill info">Queue: 0</span>
+        <button id="replayBtn" class="primary" type="button">Replay</button>
+        <a class="btn" href="/">Dashboard</a>
+      </div>
+    </header>
+
+    <div class="layout">
+      <div class="stage-shell">
+        <div id="office" class="office" aria-label="AgentNet 2D office simulation">
+          <div class="zone-label" style="left: 16px; top: 12px;">Agent Desks</div>
+
+          <div id="checkerZone" class="checker-zone">
+            <svg width="38" height="38" viewBox="0 0 38 38" aria-hidden="true">
+              <rect x="6" y="7" width="26" height="24" rx="4" fill="#0f172a" stroke="#38bdf8" stroke-width="2"></rect>
+              <path d="M12 19 L17 24 L27 13" fill="none" stroke="#22c55e" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"></path>
+            </svg>
+            <div class="checker-title">CHECKER DESK</div>
+            <div class="checker-sub">Recomputes CSV rules</div>
+          </div>
+
+          <div id="blockedZone" class="blocked-zone">
+            <div class="blocked-title">BLOCKED CORNER</div>
+          </div>
+
+          <div id="emptyNote" class="empty-overlay" style="display:none;">
+            Waiting for real events from /timeline...
+          </div>
+        </div>
+        <div id="nowPlaying" class="now-bar">Waiting for events...</div>
+      </div>
+
+      <aside class="side">
+        <h2>Agent Inspector</h2>
+        <div id="inspector" class="muted">Click any character in the office to inspect owner, skills, permissions, reputation, and recent actions.</div>
+      </aside>
+    </div>
+  </div>
+
+  <script>
+    const SVG_NS = "http://www.w3.org/2000/svg";
+    const POLL_MS = 2000;
+    const STEP_MS = 1500;
+    const PALETTE = [
+      "#38bdf8", "#a78bfa", "#34d399", "#fbbf24",
+      "#fb7185", "#f97316", "#2dd4bf", "#60a5fa"
+    ];
+
+    const state = {
+      agents: [],
+      agentsById: new Map(),
+      agentsByName: new Map(),
+      desks: new Map(),         // name -> {x, y}
+      chars: new Map(),         // name -> DOM node
+      allEvents: [],            // chronological real events from /timeline
+      seenKeys: new Set(),
+      queue: [],
+      playing: false,
+      selectedName: null,
+      globalStopped: false,
+      activeBubble: null,
+      blockedSlotsUsed: new Map(), // name -> slot index
+      playTimer: null,
+      runToken: 0,
+    };
+
+    const officeEl = document.getElementById("office");
+    const nowPlayingEl = document.getElementById("nowPlaying");
+    const queuePillEl = document.getElementById("queuePill");
+    const livePillEl = document.getElementById("livePill");
+    const emptyNoteEl = document.getElementById("emptyNote");
+    const inspectorEl = document.getElementById("inspector");
+
+    function safeEl(tag, className, text) {
+      const node = document.createElement(tag);
+      if (className) node.className = className;
+      if (text !== undefined && text !== null) node.textContent = String(text);
+      return node;
+    }
+
+    function svgEl(tag, attrs) {
+      const node = document.createElementNS(SVG_NS, tag);
+      for (const [k, v] of Object.entries(attrs || {})) {
+        node.setAttribute(k, String(v));
+      }
+      return node;
+    }
+
+    function colorForAgent(name) {
+      let hash = 0;
+      const str = String(name || "");
+      for (let i = 0; i < str.length; i++) {
+        hash = ((hash << 5) - hash + str.charCodeAt(i)) | 0;
+      }
+      return PALETTE[Math.abs(hash) % PALETTE.length];
+    }
+
+    function buildCharacterSvg(color) {
+      const svg = svgEl("svg", { width: 52, height: 52, viewBox: "0 0 52 52", "aria-hidden": "true" });
+      // Torso
+      svg.appendChild(svgEl("rect", { x: 13, y: 31, width: 26, height: 16, rx: 7, fill: color, stroke: "#0f172a", "stroke-width": 2 }));
+      // Head
+      svg.appendChild(svgEl("rect", { x: 14, y: 10, width: 24, height: 21, rx: 8, fill: "#f8fafc", stroke: "#0f172a", "stroke-width": 2 }));
+      // Antenna
+      svg.appendChild(svgEl("line", { x1: 26, y1: 10, x2: 26, y2: 5, stroke: "#cbd5e1", "stroke-width": 2 }));
+      svg.appendChild(svgEl("circle", { cx: 26, cy: 4, r: 2.5, fill: color }));
+      // Visor / eyes
+      svg.appendChild(svgEl("rect", { x: 18, y: 16, width: 16, height: 8, rx: 4, fill: "#0f172a" }));
+      svg.appendChild(svgEl("circle", { cx: 22.5, cy: 20, r: 1.9, fill: color }));
+      svg.appendChild(svgEl("circle", { cx: 29.5, cy: 20, r: 1.9, fill: color }));
+      return svg;
+    }
+
+    function eventKey(ev) {
+      return `${ev.kind}:${ev.sort_id}:${ev.created_at}`;
+    }
+
+    function computeDeskPosition(index) {
+      const cols = 3;
+      const col = index % cols;
+      const row = Math.floor(index / cols);
+      const startX = 110;
+      const gapX = 175;
+      const startY = 108;
+      const gapY = 128;
+      return {
+        x: startX + col * gapX,
+        y: Math.min(470, startY + row * gapY),
+      };
+    }
+
+    function getCheckerPos() {
+      const w = officeEl.clientWidth || 840;
+      return { x: w - 108, y: 122 };
+    }
+
+    function getBlockedPos(name) {
+      const w = officeEl.clientWidth || 840;
+      const h = officeEl.clientHeight || 540;
+      if (!state.blockedSlotsUsed.has(name)) {
+        state.blockedSlotsUsed.set(name, state.blockedSlotsUsed.size);
+      }
+      const slot = state.blockedSlotsUsed.get(name) % 4;
+      const col = slot % 2;
+      const row = Math.floor(slot / 2);
+      return {
+        x: w - 180 + col * 86,
+        y: h - 105 + row * 40,
+      };
+    }
+
+    function ensureDeskAndCharacter(agent, index) {
+      let desk = officeEl.querySelector(`.desk[data-agent="${CSS.escape(agent.name)}"]`);
+      const pos = computeDeskPosition(index);
+      state.desks.set(agent.name, pos);
+
+      if (!desk) {
+        desk = safeEl("div", "desk");
+        desk.dataset.agent = agent.name;
+        desk.appendChild(safeEl("div", "desk-monitor"));
+        desk.appendChild(safeEl("div", "desk-title", agent.name));
+        officeEl.appendChild(desk);
+      }
+      desk.style.left = `${pos.x}px`;
+      desk.style.top = `${pos.y}px`;
+
+      let charEl = state.chars.get(agent.name);
+      if (!charEl) {
+        charEl = safeEl("div", "character");
+        charEl.dataset.agent = agent.name;
+
+        const ring = safeEl("div", "avatar-ring");
+        ring.appendChild(buildCharacterSvg(colorForAgent(agent.name)));
+        charEl.appendChild(ring);
+
+        charEl.appendChild(safeEl("div", "char-name", agent.name));
+        const repBadge = safeEl("div", "char-rep", `rep ${agent.reputation}`);
+        charEl.appendChild(repBadge);
+
+        charEl.style.left = `${pos.x}px`;
+        charEl.style.top = `${pos.y + 4}px`;
+
+        charEl.addEventListener("click", () => {
+          state.selectedName = agent.name;
+          updateSelectionHighlight();
+          renderInspector();
+        });
+
+        officeEl.appendChild(charEl);
+        state.chars.set(agent.name, charEl);
+      }
+
+      // Sync stopped state & live reputation badge
+      const isStopped = Boolean(agent.stopped || state.globalStopped);
+      charEl.classList.toggle("stopped", isStopped);
+
+      const repEl = charEl.querySelector(".char-rep");
+      if (repEl) repEl.textContent = `rep ${agent.reputation}`;
+
+      let stopTag = charEl.querySelector(".stopped-tag");
+      if (isStopped && !stopTag) {
+        stopTag = safeEl("div", "stopped-tag", "STOPPED");
+        charEl.appendChild(stopTag);
+      } else if (!isStopped && stopTag) {
+        stopTag.remove();
+      }
+    }
+
+    function syncAgents(agents) {
+      state.agents = agents;
+      state.agentsById.clear();
+      state.agentsByName.clear();
+      agents.forEach((agent, idx) => {
+        state.agentsById.set(agent.id, agent);
+        state.agentsByName.set(agent.name, agent);
+        ensureDeskAndCharacter(agent, idx);
+      });
+      updateSelectionHighlight();
+      if (state.selectedName) renderInspector();
+    }
+
+    function updateSelectionHighlight() {
+      for (const [name, el] of state.chars.entries()) {
+        el.classList.toggle("selected", name === state.selectedName);
+      }
+    }
+
+    function clearVisualEffects() {
+      if (state.activeBubble) {
+        state.activeBubble.remove();
+        state.activeBubble = null;
+      }
+      officeEl.querySelectorAll(".stamp").forEach((node) => node.remove());
+      for (const el of state.chars.values()) {
+        el.classList.remove("walking");
+      }
+    }
+
+    function moveCharacter(name, target) {
+      const charEl = state.chars.get(name);
+      if (!charEl || !target) return;
+      charEl.classList.add("walking");
+      charEl.style.left = `${target.x}px`;
+      charEl.style.top = `${target.y}px`;
+      setTimeout(() => charEl.classList.remove("walking"), 680);
+    }
+
+    function showStamp(name, text, kind) {
+      const charEl = state.chars.get(name);
+      if (!charEl) return;
+      const old = charEl.querySelector(".stamp");
+      if (old) old.remove();
+      const stamp = safeEl("div", `stamp ${kind}`, text);
+      charEl.appendChild(stamp);
+    }
+
+    function showBubble(pos, text, kind) {
+      if (state.activeBubble) state.activeBubble.remove();
+      const bubble = safeEl("div", `bubble ${kind}`, text);
+      const w = officeEl.clientWidth || 840;
+      const clampedX = Math.max(155, Math.min(w - 155, pos.x));
+      const clampedY = Math.max(92, pos.y - 52);
+      bubble.style.left = `${clampedX}px`;
+      bubble.style.top = `${clampedY}px`;
+      officeEl.appendChild(bubble);
+      state.activeBubble = bubble;
+    }
+
+    function returnAllHome() {
+      state.blockedSlotsUsed.clear();
+      for (const [name, pos] of state.desks.entries()) {
+        moveCharacter(name, { x: pos.x, y: pos.y + 4 });
+      }
+    }
+
+    function parseTaskRoute(reason) {
+      const text = String(reason || "");
+      const handoff = text.match(/Task\s+\d+\s+\([^)]+\)\s+(.+?)\s+->\s+(.+?)\s+(VERIFIED|FAILED)/);
+      if (handoff) {
+        return { sender: handoff[1].trim(), receiver: handoff[2].trim(), result: handoff[3] };
+      }
+      const failedSelf = text.match(/Task\s+\d+\s+\([^)]+\)\s+(.+?)\s+FAILED\s+verification/);
+      if (failedSelf) {
+        return { sender: failedSelf[1].trim(), receiver: failedSelf[1].trim(), result: "FAILED" };
+      }
+      return null;
+    }
+
+    function playEvent(ev) {
+      clearVisualEffects();
+      const actor = String(ev.actor || "");
+      const signer = ev.actual_signer ? String(ev.actual_signer) : null;
+      const reason = String(ev.reason || "");
+      const action = String(ev.action || "");
+      const outcome = String(ev.outcome || "");
+
+      nowPlayingEl.textContent = `[${ev.kind}] ${actor} — ${action} (${outcome}): ${reason}`;
+
+      // 1) Impersonation -> real attacker goes to Blocked Corner, never the victim
+      if (outcome === "impersonation_detected") {
+        const attacker = signer && state.chars.has(signer) ? signer : actor;
+        const pos = getBlockedPos(attacker);
+        moveCharacter(attacker, pos);
+        showStamp(attacker, "✗", "bad");
+        showBubble(pos, reason, "bad");
+        return;
+      }
+
+      // 2) Fake or rejected review -> attacker goes to Blocked Corner
+      if (action === "POST /reviews" && (outcome === "rejected" || reason.includes("ignored=True") || reason.includes("not yet trusted"))) {
+        const pos = getBlockedPos(actor);
+        moveCharacter(actor, pos);
+        showStamp(actor, "✗", "bad");
+        showBubble(pos, reason, "bad");
+        return;
+      }
+
+      // 3) Task handoff (sender walks to receiver; checker pass/fail stamp)
+      const route = parseTaskRoute(reason);
+      if (route && state.chars.has(route.sender)) {
+        const recvDesk = state.desks.get(route.receiver);
+        if (route.result === "VERIFIED") {
+          const target = recvDesk ? { x: recvDesk.x, y: recvDesk.y + 4 } : getCheckerPos();
+          moveCharacter(route.sender, target);
+          showStamp(route.receiver, "✓", "ok");
+          showBubble(target, reason, "ok");
+        } else {
+          const checkerPos = getCheckerPos();
+          moveCharacter(route.receiver, checkerPos);
+          showStamp(route.receiver, "✗", "bad");
+          showBubble(checkerPos, reason, "bad");
+        }
+        return;
+      }
+
+      // 4) Reputation change event
+      if (ev.kind === "reputation") {
+        const deltaMatch = outcome.match(/\(([+-]?\d+)\)/);
+        const delta = deltaMatch ? Number(deltaMatch[1]) : 0;
+        const targetName = state.chars.has(actor) ? actor : signer;
+        const desk = state.desks.get(targetName) || getCheckerPos();
+        if (delta > 0) {
+          moveCharacter(targetName, { x: desk.x, y: desk.y + 4 });
+          showStamp(targetName, `+${delta}`, "ok");
+          showBubble(desk, reason, "ok");
+        } else if (delta < 0) {
+          const checkerPos = getCheckerPos();
+          moveCharacter(targetName, reason.toLowerCase().includes("impersonation") ? getBlockedPos(targetName) : checkerPos);
+          showStamp(targetName, String(delta), "bad");
+          showBubble(reason.toLowerCase().includes("impersonation") ? getBlockedPos(targetName) : checkerPos, reason, "bad");
+        } else {
+          showStamp(targetName, "0", "warn");
+          showBubble(desk, reason, "warn");
+        }
+        return;
+      }
+
+      // 5) Stopped / resumed events
+      if (outcome === "stopped") {
+        const target = state.chars.has(actor) ? state.desks.get(actor) : getBlockedPos("global");
+        if (target) showBubble(target, reason, "bad");
+        if (state.chars.has(actor)) showStamp(actor, "■", "bad");
+        return;
+      }
+
+      // 6) Discovery / other real accepted or rejected events
+      const fallbackName = state.chars.has(actor) ? actor : null;
+      if (fallbackName) {
+        const desk = state.desks.get(fallbackName);
+        if (outcome === "rejected") {
+          showStamp(fallbackName, "✗", "bad");
+          showBubble(desk, reason, "bad");
+        } else {
+          showStamp(fallbackName, "✓", "ok");
+          showBubble(desk, reason, "ok");
+        }
+      }
+    }
+
+    function updateQueuePill() {
+      queuePillEl.textContent = `Queue: ${state.queue.length}`;
+    }
+
+    function pumpQueue(myToken) {
+      if (myToken !== state.runToken) return;
+      if (!state.queue.length) {
+        state.playing = false;
+        updateQueuePill();
+        return;
+      }
+      state.playing = true;
+      const next = state.queue.shift();
+      updateQueuePill();
+      playEvent(next);
+      state.playTimer = setTimeout(() => pumpQueue(myToken), STEP_MS);
+    }
+
+    function startQueueIfIdle() {
+      if (!state.playing && state.queue.length) {
+        pumpQueue(state.runToken);
+      }
+    }
+
+    function renderInspector() {
+      const agent = state.agentsByName.get(state.selectedName);
+      if (!agent) {
+        inspectorEl.textContent = "Click any character in the office to inspect owner, skills, permissions, reputation, and recent actions.";
+        return;
+      }
+      inspectorEl.innerHTML = "";
+
+      const title = safeEl("div", "");
+      title.style.display = "flex";
+      title.style.justifyContent = "space-between";
+      title.style.alignItems = "center";
+      title.appendChild(safeEl("strong", "", agent.name));
+      const isStopped = Boolean(agent.stopped || state.globalStopped);
+      const badge = safeEl("span", `pill ${isStopped ? "stopped" : ""}`, isStopped ? "STOPPED" : "Active");
+      title.appendChild(badge);
+      inspectorEl.appendChild(title);
+
+      inspectorEl.appendChild(safeEl("div", "muted", `Owner: ${agent.owner}`));
+      inspectorEl.appendChild(safeEl("div", "muted", `Reputation: ${agent.reputation} / 100`));
+
+      const barBg = safeEl("div", "bar-bg");
+      const barFill = safeEl("div", "bar-fill");
+      const score = Math.max(0, Math.min(100, Number(agent.reputation) || 0));
+      barFill.style.width = `${score}%`;
+      barFill.style.background = score >= 40 ? "#22c55e" : (score >= 20 ? "#f59e0b" : "#ef4444");
+      barBg.appendChild(barFill);
+      inspectorEl.appendChild(barBg);
+
+      inspectorEl.appendChild(safeEl("div", "muted", "Skills:"));
+      const skillBox = safeEl("div", "chips");
+      for (const s of agent.skills || []) skillBox.appendChild(safeEl("span", "chip", s));
+      inspectorEl.appendChild(skillBox);
+
+      inspectorEl.appendChild(safeEl("div", "muted", "Permissions:"));
+      const permBox = safeEl("div", "chips");
+      for (const p of agent.permissions || []) permBox.appendChild(safeEl("span", "chip", p));
+      if (!(agent.permissions || []).length) permBox.appendChild(safeEl("span", "chip", "none"));
+      inspectorEl.appendChild(permBox);
+
+      inspectorEl.appendChild(safeEl("div", "muted", "Recent actions:"));
+      const recent = state.allEvents
+        .filter((e) => e.actor === agent.name || e.actual_signer === agent.name)
+        .slice(-6)
+        .reverse();
+      if (!recent.length) {
+        inspectorEl.appendChild(safeEl("div", "recent-item muted", "No recorded events yet."));
+      } else {
+        for (const item of recent) {
+          const card = safeEl("div", "recent-item");
+          card.appendChild(safeEl("strong", "", `${item.action} (${item.outcome})`));
+          card.appendChild(safeEl("div", "muted", item.reason));
+          inspectorEl.appendChild(card);
+        }
+      }
+    }
+
+    async function poll() {
+      try {
+        const [agentsResp, timelineResp, statusResp] = await Promise.all([
+          fetch("/agents"),
+          fetch("/timeline"),
+          fetch("/status"),
+        ]);
+        const agents = await agentsResp.json();
+        const timeline = await timelineResp.json();
+        const netStatus = await statusResp.json();
+
+        state.globalStopped = Boolean(netStatus.global_stopped);
+        if (state.globalStopped) {
+          livePillEl.className = "pill stopped";
+          livePillEl.textContent = "NETWORK STOPPED";
+        } else {
+          livePillEl.className = "pill";
+          livePillEl.textContent = "Live · 2s";
+        }
+
+        syncAgents(agents);
+
+        // /timeline is newest-first; reverse so we queue chronologically.
+        const chronological = timeline.slice().reverse();
+        state.allEvents = chronological;
+        emptyNoteEl.style.display = chronological.length ? "none" : "block";
+
+        for (const ev of chronological) {
+          const k = eventKey(ev);
+          if (!state.seenKeys.has(k)) {
+            state.seenKeys.add(k);
+            state.queue.push(ev);
+          }
+        }
+        updateQueuePill();
+        startQueueIfIdle();
+        if (state.selectedName) renderInspector();
+      } catch (err) {
+        livePillEl.className = "pill stopped";
+        livePillEl.textContent = "Poll error";
+        nowPlayingEl.textContent = `Could not reach API: ${err.message}`;
+      }
+    }
+
+    document.getElementById("replayBtn").addEventListener("click", () => {
+      state.runToken += 1;
+      clearTimeout(state.playTimer);
+      state.playing = false;
+      clearVisualEffects();
+      returnAllHome();
+      state.queue = state.allEvents.slice();
+      updateQueuePill();
+      if (!state.queue.length) {
+        nowPlayingEl.textContent = "No real events to replay yet.";
+        return;
+      }
+      pumpQueue(state.runToken);
+    });
+
+    poll();
+    setInterval(poll, POLL_MS);
+  </script>
+</body>
+</html>

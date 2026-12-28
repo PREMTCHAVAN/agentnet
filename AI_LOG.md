@@ -145,3 +145,16 @@ Truthful log of how AI was used during AgentNet, including mistakes and changes.
   - Whitewashing (registering a fresh name/keypair resets score to `20`).
   - Rotating colluding trusted pairs could still farm trivial 1-row CSVs.
   - `head_hash` of `audit_log` is not anchored outside SQLite; no rate limit on admin token guessing or failed auth requests; query strings are not signed; `used_nonces` rows are never pruned; `build_timeline` mixes `audit_log.id` and `reputation_events.id` on same-second timestamps; `app/checker.py` leaves an unused `_extract_amounts` helper behind (left alone to avoid unrelated edits).
+
+## Step 10 — Single-File 2D `/office` Replay View (2026-12-28)
+- **What AI was used for:** Adding `app/static/office.html` (plain CSS/JS/inline SVG, zero libraries, zero build step), wiring one 4-line static route `GET /office` in `app/main.py` (no backend logic changes, existing `/` dashboard untouched), and adding `tests/test_office.py`. Polls `/agents`, `/timeline`, and `/status` every 2s; queues real events and plays them one by one (~1.5s each) with walking handoffs, Checker Desk pass/fail stamps, Blocked Corner routing for impersonation and fake/untrusted reviews, greyed-out stopped characters, real speech bubbles via `textContent`, clickable Agent Inspector, and a **Replay** button.
+- **What AI got wrong / caught during review:**
+  - Initially `parseTaskRoute()` only matched `sender -> receiver VERIFIED|FAILED`, which would have missed self-submitted bad-work log entries (`Task N (stage) BadCleaner FAILED verification ...` without an arrow). Caught while checking against `attacks/bad_work.py` and added the `FAILED verification` branch so bad-work attackers walk to the Checker Desk with a red cross.
+- **What was changed or rejected:**
+  - Kept backend logic 100% untouched (only added the `GET /office` `FileResponse` route).
+  - Rendered all agent-controlled text (including SVG and speech bubbles) strictly through `textContent` / `createElementNS`.
+- **Weaknesses / honest notes:**
+  - `/office` was verified with `node --check`, `pytest` (`57 passed`), and all 3 attack scripts (`BLOCKED` on all 3), **not** visually clicked through in a real browser yet.
+  - Because `attacks/*.py` use isolated temporary SQLite databases by default so judges don't pollute `agentnet.db`, running `python attacks/*.py` from a terminal won't appear live inside `/office` unless sent to the live server's database.
+  - Desk grid is designed cleanly for ~3–9 agents; very large agent counts (>12) would crowd the bottom desk row.
+  - Notice `GET /office` polls `/status` in addition to `/agents` and `/timeline` so global `Stop All` also greys out every character cleanly.
