@@ -1,12 +1,16 @@
 """FastAPI server for AgentNet — full backend + single HTML dashboard."""
 
+import os
+import re
 import sqlite3
+import subprocess
+import sys
 import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Literal
 
-from fastapi import Depends, FastAPI, HTTPException, status
+from fastapi import Depends, FastAPI, HTTPException, Request, status
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -18,6 +22,13 @@ from app.workers import STAGE_REQUIREMENTS, run_stage
 
 DASHBOARD_PATH = Path(__file__).resolve().parent / "static" / "index.html"
 OFFICE_PATH = Path(__file__).resolve().parent / "static" / "office.html"
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+DEMO_SCRIPTS: dict[str, Path] = {
+    "task": PROJECT_ROOT / "pipeline.py",
+    "impersonation": PROJECT_ROOT / "attacks" / "impersonation.py",
+    "fake_reviews": PROJECT_ROOT / "attacks" / "fake_reviews.py",
+    "bad_work": PROJECT_ROOT / "attacks" / "bad_work.py",
+}
 
 
 def _clean_tags(values: list[str], field_name: str, require_non_empty: bool = False) -> list[str]:
@@ -614,6 +625,69 @@ def admin_resume_all() -> dict[str, Any]:
         reason="Global stop cleared by human operator.",
     )
     return {"global_stopped": False}
+
+
+def _resolve_self_url(request: Request) -> str:
+    """Resolve the URL pointing back to this same server (local or deployed behind a proxy)."""
+    configured = os.environ.get("AGENTNET_SELF_URL", "").strip()
+    if configured:
+        return configured.rstrip("/")
+    proto = request.headers.get("x-forwarded-proto", "").split(",")[0].strip()
+    host = request.headers.get("x-forwarded-host", "").split(",")[0].strip() or request.headers.get("host", "").strip()
+    if proto and host:
+        return f"{proto}://{host}".rstrip("/")
+    return str(request.base_url).rstrip("/")
+
+
+@app.post("/admin/run/{action}", dependencies=[Depends(verify_admin_token)])
+def admin_run_script(action: str, request: Request) -> dict[str, Any]:
+    """Run one of the fixed demo/attack scripts against this server (no user input in command)."""
+    script_path = DEMO_SCRIPTS.get(action)
+    if script_path is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Unknown action '{action}'. Allowed: {', '.join(sorted(DEMO_SCRIPTS))}.",
+        )
+
+    env = os.environ.copy()
+    env["AGENTNET_BASE_URL"] = _resolve_self_url(request)
+    try:
+        completed = subprocess.run(
+            [sys.executable, str(script_path)],
+            cwd=str(PROJECT_ROOT),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=60,
+            shell=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise HTTPException(
+            status_code=status.HTTP_504_GATEWAY_TIMEOUT,
+            detail=f"Script '{script_path.name}' timed out after 60s.",
+        ) from exc
+
+    output = (completed.stdout or "").strip()
+    if completed.stderr:
+        # Omit noisy starlette deprecation warnings from the side panel if stdout is clean.
+        err_lines = [
+            line for line in completed.stderr.splitlines()
+            if "StarletteDeprecationWarning" not in line and "from starlette.testclient import TestClient" not in line
+        ]
+        stderr_clean = "\n".join(err_lines).strip()
+        if stderr_clean:
+            output = f"{output}\n\n[stderr]\n{stderr_clean}".strip()
+
+    verdict_match = re.search(r"^Verdict:\s*(.+)$", output, flags=re.MULTILINE)
+    verdict = verdict_match.group(1).strip() if verdict_match else ("COMPLETED" if completed.returncode == 0 else "ERROR")
+
+    return {
+        "action": action,
+        "script": str(script_path.relative_to(PROJECT_ROOT)).replace("\\", "/"),
+        "exit_code": completed.returncode,
+        "verdict": verdict,
+        "output": output or "(no output)",
+    }
 
 
 class PublicTaskOut(BaseModel):

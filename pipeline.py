@@ -1,5 +1,9 @@
 """Run the 3-agent expense pipeline using real Ed25519-signed requests.
 
+Supports two modes:
+- Default (no AGENTNET_BASE_URL): runs in-process via FastAPI TestClient.
+- Live server (AGENTNET_BASE_URL set): sends real HTTP requests to that server.
+
 Flow:
 1. Cleaner cleans the messy CSV via signed POST /tasks (stage='clean').
 2. Cleaner discovers the best Analyst via signed POST /discover
@@ -8,13 +12,16 @@ Flow:
 4. Analyst discovers the best Reporter via signed POST /discover
    (skill='write_summary', permission='read_analysis', highest reputation).
 5. Analyst sends the analysis to Reporter via signed POST /tasks (stage='report').
-6. Reporter returns a short report (LLM if GEMINI_API_KEY is set, else fallback).
+6. Reporter delivers the exact verified fixed-template report (plus optional unverified AI commentary).
 """
 
 import json
+import os
+import sys
 from pathlib import Path
 from typing import Any
 
+import httpx
 from fastapi.testclient import TestClient
 
 from app.crypto import make_auth_headers
@@ -25,7 +32,7 @@ SAMPLE_CSV_PATH = Path(__file__).resolve().parent / "data" / "sample_expenses.cs
 
 
 def _signed_post(
-    client: TestClient,
+    client: TestClient | httpx.Client,
     agent: dict[str, Any],
     private_pem: bytes,
     path: str,
@@ -50,7 +57,7 @@ def _load_agent_key(agent_name: str, keys_dir: Path) -> bytes:
 
 
 def run_pipeline(
-    client: TestClient,
+    client: TestClient | httpx.Client,
     csv_text: str,
     keys_dir: str | Path = DEFAULT_KEYS_DIR,
 ) -> dict[str, Any]:
@@ -126,12 +133,7 @@ def run_pipeline(
     }
 
 
-if __name__ == "__main__":
-    seed_agents()
-    csv_data = SAMPLE_CSV_PATH.read_text(encoding="utf-8")
-    with TestClient(app) as client:
-        result = run_pipeline(client, csv_data)
-
+def _print_result(result: dict[str, Any]) -> None:
     print("1) CLEAN:", result["clean_task"]["note"])
     print("2) DISCOVER ANALYST:", result["analyst_discovery"]["reason"])
     print("3) ANALYZE:", result["analyze_task"]["note"])
@@ -139,3 +141,26 @@ if __name__ == "__main__":
     print("5) REPORT:", result["report_task"]["note"])
     print("\n--- Final Report ---")
     print(result["report_task"]["output_data"]["report_text"])
+    if result["report_task"]["output_data"].get("commentary"):
+        print("\n--- AI Commentary (unverified) ---")
+        print(result["report_task"]["output_data"]["commentary"])
+    print("\nVerdict: COMPLETED")
+
+
+if __name__ == "__main__":
+    seed_agents()
+    csv_data = SAMPLE_CSV_PATH.read_text(encoding="utf-8")
+    target_url = os.environ.get("AGENTNET_BASE_URL", "").strip()
+    try:
+        if target_url:
+            with httpx.Client(base_url=target_url, timeout=30.0) as client:
+                result = run_pipeline(client, csv_data)
+        else:
+            with TestClient(app) as client:
+                result = run_pipeline(client, csv_data)
+    except httpx.HTTPStatusError as exc:
+        print(f"Pipeline stopped by server: HTTP {exc.response.status_code}")
+        print(exc.response.text)
+        print("Verdict: BLOCKED")
+        sys.exit(0)
+    _print_result(result)

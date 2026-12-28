@@ -5,12 +5,13 @@ Private keys are saved locally to keys/<name>.pem (never sent to SQLite).
 Only public keys are stored in the database.
 """
 
+import os
 from pathlib import Path
 
 from app import db
 from app.crypto import generate_keypair
 
-DEFAULT_KEYS_DIR = Path(__file__).resolve().parent / "keys"
+DEFAULT_KEYS_DIR = Path(os.environ.get("AGENTNET_KEYS_DIR", Path(__file__).resolve().parent / "keys"))
 
 SEED_AGENTS = [
     {

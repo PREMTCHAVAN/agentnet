@@ -158,3 +158,16 @@ Truthful log of how AI was used during AgentNet, including mistakes and changes.
   - Because `attacks/*.py` use isolated temporary SQLite databases by default so judges don't pollute `agentnet.db`, running `python attacks/*.py` from a terminal won't appear live inside `/office` unless sent to the live server's database.
   - Desk grid is designed cleanly for ~3–9 agents; very large agent counts (>12) would crowd the bottom desk row.
   - Notice `GET /office` polls `/status` in addition to `/agents` and `/timeline` so global `Stop All` also greys out every character cleanly.
+
+## Step 11 — Demo-Ready 1920x1080 `/office` & Admin Script Runner (2026-12-28)
+- **What AI was used for:** Upgrading `app/static/office.html` to a zero-scroll `1920x1080` layout with characters standing cleanly below their desks, fixed top event strip (big event title + speech bubble reason), larger text, corner controls (`Run Task`, `Impersonation`, `Fake Reviews`, `Bad Work`, `Stop All`, `Resume`, `Replay`, password token field, disabled while running), and a right side panel showing real script output + verdict (`BLOCKED` / `PARTIALLY ...` / `COMPLETED` / `ERROR`) above the Agent Inspector. Added optional `AGENTNET_BASE_URL` live HTTP mode (plus unique attacker naming on repeat live runs) to `pipeline.py` and `attacks/*.py`, keeping default CLI isolated temp-DB mode unchanged. Added admin-token-protected `POST /admin/run/{action}` in `app/main.py` using a strict allowlist and `subprocess.run(..., shell=False)` with zero user input in the command. Added optional `AGENTNET_KEYS_DIR` in `seed.py` so tests never overwrite local `keys/`. No attack, scoring, or auth logic was changed.
+- **What AI got wrong / caught before running:**
+  - Initially `test_admin_run_scripts_target_live_server_and_cli_still_works` called `seed_agents(db_path=test_db)` without a separate `keys_dir`, which would have overwritten the local `keys/*.pem` files. Caught before running and added `AGENTNET_KEYS_DIR` support so the test uses `tmp_path / "keys"`.
+- **What was changed or rejected:**
+  - Kept `app/auth.py`, `app/checker.py`, `app/crypto.py`, `app/db.py`, and `app/workers.py` completely untouched.
+  - On repeat live runs against the same server, attacker scripts append `-2`, `-3`, etc. if a name already exists (CLI temp-DB mode keeps original names unchanged).
+  - Left `POST /admin/run/{action}` resolving `AGENTNET_SELF_URL` (if set), else `X-Forwarded-Proto` + `Host`, else `request.base_url`, so it targets the same server both locally and when deployed.
+- **Weaknesses / honest notes:**
+  - Running attacks from `/office` adds new attacker agents (`Mallory`, `ShadeAnalyst`, `Sybil1..3`, `BadCleaner`, etc.) to the live DB each click; for >15 agents the desk grid gets crowded at `1920x1080`.
+  - If deployed on a host whose reverse proxy cannot route a container's outbound request back to its own public URL, set `AGENTNET_SELF_URL=http://127.0.0.1:<PORT>`.
+  - Layout was verified via `node --check`, `pytest` (`58 passed`, including real live `uvicorn` HTTP subprocess test), and all 3 CLI attack checks — not visually inspected in a real `1920x1080` browser screenshot here yet.
