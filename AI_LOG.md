@@ -171,3 +171,11 @@ Truthful log of how AI was used during AgentNet, including mistakes and changes.
   - Running attacks from `/office` adds new attacker agents (`Mallory`, `ShadeAnalyst`, `Sybil1..3`, `BadCleaner`, etc.) to the live DB each click; for >15 agents the desk grid gets crowded at `1920x1080`.
   - If deployed on a host whose reverse proxy cannot route a container's outbound request back to its own public URL, set `AGENTNET_SELF_URL=http://127.0.0.1:<PORT>`.
   - Layout was verified via `node --check`, `pytest` (`58 passed`, including real live `uvicorn` HTTP subprocess test), and all 3 CLI attack checks — not visually inspected in a real `1920x1080` browser screenshot here yet.
+
+## Step 12 — `/office` Layout Polish (No Backend Changes) (2026-12-28)
+- **What AI was used for:** Updating only `app/static/office.html` to show a two-row header (title/status on row 1, password box + buttons on row 2), strictly 3 desks in one row (`Cleaner`, `Analyst`, `Reporter`) plus `CHECKER DESK` to the right, a separate `BLOCKED CORNER` box below the desks showing at most 4 small non-desk attacker characters only when their event plays (plus `+N more`), and descriptive event headlines (e.g. `TASK VERIFIED`, `IMPERSONATION BLOCKED`, `FAKE REVIEW BLOCKED`, `BAD WORK CAUGHT`, `PARTNER DISCOVERED`, `AGENT PING VERIFIED` — never generic `EVENT ACCEPTED`).
+- **What AI got wrong / unfinished:**
+  - Started a temporary `uvicorn` on port `8099` to run an automated 1900×900 browser layout check, but the browser check was paused when the user took over the tab. Automated screenshot/DOM overlap verification at 1900×900 was therefore **not** completed yet; verified via `node --check` and `pytest tests/test_office.py` (`3 passed`).
+- **What was changed or rejected:**
+  - Zero backend files changed in this step.
+  - Non-desk agents no longer get desks on the main floor.
